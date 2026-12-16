@@ -332,6 +332,141 @@ CREATE TABLE IF NOT EXISTS storefront_listings (
     kit_json TEXT NOT NULL DEFAULT '{}',
     created_at TEXT NOT NULL
 );
+
+CREATE TABLE IF NOT EXISTS autopilot_config (
+    id INTEGER PRIMARY KEY,
+    enabled INTEGER NOT NULL DEFAULT 1,
+    mode TEXT NOT NULL DEFAULT 'full_auto',
+    kill_switch INTEGER NOT NULL DEFAULT 0,
+    daily_spend_cap REAL NOT NULL DEFAULT 70.0,
+    monthly_spend_cap REAL NOT NULL DEFAULT 1500.0,
+    min_qualification_score INTEGER NOT NULL DEFAULT 80,
+    max_active_products INTEGER NOT NULL DEFAULT 3,
+    target_geos_json TEXT NOT NULL DEFAULT '["DE","GB","NL"]',
+    store_base_url TEXT NOT NULL DEFAULT 'https://4sb-brandos.vercel.app',
+    meta_ad_account_id TEXT NOT NULL DEFAULT '',
+    meta_page_id TEXT NOT NULL DEFAULT '',
+    meta_instagram_actor_id TEXT NOT NULL DEFAULT '',
+    meta_pixel_id TEXT NOT NULL DEFAULT '',
+    auto_source_cj INTEGER NOT NULL DEFAULT 1,
+    auto_publish_store INTEGER NOT NULL DEFAULT 1,
+    auto_generate_creatives INTEGER NOT NULL DEFAULT 1,
+    auto_launch_meta INTEGER NOT NULL DEFAULT 1,
+    auto_optimize_meta INTEGER NOT NULL DEFAULT 1,
+    auto_fulfill_cj INTEGER NOT NULL DEFAULT 1,
+    updated_at TEXT NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS autopilot_runs (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    run_type TEXT NOT NULL,
+    trigger_source TEXT NOT NULL DEFAULT 'manual',
+    status TEXT NOT NULL DEFAULT 'completed',
+    actions_count INTEGER NOT NULL DEFAULT 0,
+    summary_json TEXT NOT NULL DEFAULT '{}',
+    error_message TEXT NOT NULL DEFAULT '',
+    started_at TEXT NOT NULL,
+    finished_at TEXT NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS autopilot_actions (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    run_id INTEGER NOT NULL DEFAULT 0,
+    action_type TEXT NOT NULL,
+    target_ref TEXT NOT NULL DEFAULT '',
+    status TEXT NOT NULL DEFAULT 'executed',
+    details_json TEXT NOT NULL DEFAULT '{}',
+    created_at TEXT NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS sourcing_matches (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    keyword TEXT NOT NULL,
+    product_name TEXT NOT NULL,
+    listing_slug TEXT NOT NULL DEFAULT '',
+    supplier_source TEXT NOT NULL DEFAULT 'cj_dropshipping',
+    cj_pid TEXT NOT NULL DEFAULT '',
+    cj_vid TEXT NOT NULL DEFAULT '',
+    supplier_product_name TEXT NOT NULL DEFAULT '',
+    product_image_url TEXT NOT NULL DEFAULT '',
+    cj_unit_price REAL NOT NULL DEFAULT 0,
+    shipping_cost REAL NOT NULL DEFAULT 0,
+    shipping_days TEXT NOT NULL DEFAULT '7-12 days',
+    warehouse_country TEXT NOT NULL DEFAULT 'CN',
+    target_geo TEXT NOT NULL DEFAULT 'DE',
+    selected INTEGER NOT NULL DEFAULT 0,
+    raw_json TEXT NOT NULL DEFAULT '{}',
+    created_at TEXT NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS ad_creatives (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    listing_slug TEXT NOT NULL,
+    product_name TEXT NOT NULL,
+    target_geo TEXT NOT NULL DEFAULT 'DE',
+    creative_type TEXT NOT NULL DEFAULT 'static_image',
+    angle_name TEXT NOT NULL DEFAULT '',
+    hook TEXT NOT NULL DEFAULT '',
+    primary_text TEXT NOT NULL DEFAULT '',
+    headline TEXT NOT NULL DEFAULT '',
+    cta TEXT NOT NULL DEFAULT 'SHOP_NOW',
+    media_url TEXT NOT NULL DEFAULT '',
+    render_provider TEXT NOT NULL DEFAULT 'builtin_svg',
+    render_job_id TEXT NOT NULL DEFAULT '',
+    video_script_json TEXT NOT NULL DEFAULT '{}',
+    meta_image_hash TEXT NOT NULL DEFAULT '',
+    meta_video_id TEXT NOT NULL DEFAULT '',
+    meta_creative_id TEXT NOT NULL DEFAULT '',
+    status TEXT NOT NULL DEFAULT 'ready',
+    created_at TEXT NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS meta_campaigns (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    listing_slug TEXT NOT NULL,
+    product_name TEXT NOT NULL,
+    target_geo TEXT NOT NULL DEFAULT 'DE',
+    landing_page_url TEXT NOT NULL DEFAULT '',
+    meta_campaign_id TEXT NOT NULL DEFAULT '',
+    meta_adset_ids_json TEXT NOT NULL DEFAULT '[]',
+    meta_ad_ids_json TEXT NOT NULL DEFAULT '[]',
+    daily_budget REAL NOT NULL DEFAULT 70.0,
+    status TEXT NOT NULL DEFAULT 'draft',
+    spend_total REAL NOT NULL DEFAULT 0,
+    revenue_total REAL NOT NULL DEFAULT 0,
+    purchases_total INTEGER NOT NULL DEFAULT 0,
+    roas REAL NOT NULL DEFAULT 0,
+    last_scaled_at TEXT NOT NULL DEFAULT '',
+    last_synced_at TEXT NOT NULL DEFAULT '',
+    raw_json TEXT NOT NULL DEFAULT '{}',
+    created_at TEXT NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS storefront_orders (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    order_number TEXT NOT NULL UNIQUE,
+    stripe_session_id TEXT NOT NULL DEFAULT '',
+    stripe_payment_intent TEXT NOT NULL DEFAULT '',
+    listing_slug TEXT NOT NULL,
+    product_name TEXT NOT NULL,
+    quantity INTEGER NOT NULL DEFAULT 1,
+    unit_price REAL NOT NULL DEFAULT 0,
+    total_amount REAL NOT NULL DEFAULT 0,
+    currency TEXT NOT NULL DEFAULT 'EUR',
+    customer_email TEXT NOT NULL DEFAULT '',
+    customer_name TEXT NOT NULL DEFAULT '',
+    shipping_address_json TEXT NOT NULL DEFAULT '{}',
+    payment_status TEXT NOT NULL DEFAULT 'pending',
+    fulfillment_status TEXT NOT NULL DEFAULT 'unfulfilled',
+    cj_order_id TEXT NOT NULL DEFAULT '',
+    tracking_number TEXT NOT NULL DEFAULT '',
+    utm_source TEXT NOT NULL DEFAULT '',
+    utm_campaign TEXT NOT NULL DEFAULT '',
+    utm_content TEXT NOT NULL DEFAULT '',
+    fbclid TEXT NOT NULL DEFAULT '',
+    capi_sent INTEGER NOT NULL DEFAULT 0,
+    created_at TEXT NOT NULL
+);
 """
 
 

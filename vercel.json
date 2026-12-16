@@ -10,8 +10,25 @@
   },
   "rewrites": [
     {
-      "source": "/((?!api/|api$|store/|store$|assets/|favicon\\.svg|vite\\.svg).*)",
+      "source": "/((?!api/|api$|store/|store$|lp/|lp$|assets/|favicon\\.svg|vite\\.svg).*)",
       "destination": "/index.html"
     }
-  ]
+  ],
+  "schedules": {
+    "autopilot-discovery": {
+      "schedule": "0 6 * * *",
+      "path": "/api/autopilot/cron/discovery",
+      "requestMethod": "POST"
+    },
+    "autopilot-launch": {
+      "schedule": "0 8 * * *",
+      "path": "/api/autopilot/cron/launch",
+      "requestMethod": "POST"
+    },
+    "autopilot-optimize": {
+      "schedule": "0 */4 * * *",
+      "path": "/api/autopilot/cron/optimize",
+      "requestMethod": "POST"
+    }
+  }
 }

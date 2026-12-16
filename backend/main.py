@@ -3,11 +3,13 @@
 from __future__ import annotations
 
 import json
+import os
+import uuid
 from contextlib import asynccontextmanager
 from pathlib import Path
 from typing import Any
 
-from fastapi import FastAPI, File, Form, HTTPException, UploadFile
+from fastapi import FastAPI, File, Form, HTTPException, Request, UploadFile
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import FileResponse, HTMLResponse, Response
 from fastapi.staticfiles import StaticFiles
@@ -21,7 +23,26 @@ from config import (
     save_runtime_setting,
 )
 from database import _scalar_count, get_conn, init_db, is_postgres, row_to_dict, utc_now
+from services.autopilot_engine import (
+    get_integration_readiness,
+    get_or_init_autopilot_config,
+    run_creative_and_launch_cycle,
+    run_discovery_and_sourcing_cycle,
+    run_full_autonomous_cycle,
+    run_meta_optimizer_cycle,
+    trigger_emergency_kill_switch,
+    update_autopilot_config,
+)
+from services.checkout_engine import (
+    create_stripe_checkout_session,
+    verify_stripe_webhook_signature,
+)
+from services.cj_sourcing_engine import (
+    create_cj_fulfillment_order,
+    search_cj_products,
+)
 from services.compliance_engine import evaluate_eu_compliance
+from services.creative_factory import build_4sb_creative_pack, render_static_ad_png
 from services.intelligence_engine import (
     calibrate_scoring_weights,
     generate_kill_test_card,
@@ -33,6 +54,7 @@ from services.meta_4sb_engine import (
     generate_4sb_blueprint,
     rewrite_copy_with_emojis,
 )
+from services.meta_ads_api import resolve_meta_ids, send_meta_capi_purchase
 from services.pricing_engine import evaluate_product_economics
 from services.radar_engine import (
     analyze_ad_library_export,
@@ -42,7 +64,12 @@ from services.radar_engine import (
 )
 from services.reddit_engine import list_demographic_presets, search_reddit_pain_points
 from services.storefront_engine import build_storefront_launch_kit, export_shopify_products_csv
-from services.storefront_renderer import render_product_page, render_storefront_index
+from services.storefront_renderer import (
+    render_ad_landing_page,
+    render_order_success_page,
+    render_product_page,
+    render_storefront_index,
+)
 from services.trends_engine import (
     fetch_live_trending_rss,
     list_market_profiles,
@@ -1631,10 +1658,31 @@ def api_export_shopify_csv() -> Response:
     )
 
 
+def _get_active_pixel_id() -> str:
+    try:
+        with get_conn() as conn:
+            cfg = get_or_init_autopilot_config(conn)
+            return resolve_meta_ids(cfg).get("pixel_id") or ""
+    except Exception:
+        return os.environ.get("META_PIXEL_ID", "").strip()
+
+
 @app.get("/store", response_class=HTMLResponse)
 def customer_storefront_home() -> HTMLResponse:
     listings = _load_storefront_listings()
-    return HTMLResponse(content=render_storefront_index(listings))
+    return HTMLResponse(content=render_storefront_index(listings, pixel_id=_get_active_pixel_id()))
+
+
+@app.get("/store/order-success", response_class=HTMLResponse)
+def customer_order_success(order: str = "", session_id: str = "") -> HTMLResponse:
+    row = None
+    with get_conn() as conn:
+        if order:
+            row = conn.execute("SELECT * FROM storefront_orders WHERE order_number = ?", (order,)).fetchone()
+        elif session_id:
+            row = conn.execute("SELECT * FROM storefront_orders WHERE stripe_session_id = ?", (session_id,)).fetchone()
+    order_dict = row_to_dict(row) if row else None
+    return HTMLResponse(content=render_order_success_page(order_dict, order_number=order, pixel_id=_get_active_pixel_id()))
 
 
 @app.get("/store/p/{slug}", response_class=HTMLResponse)
@@ -1645,7 +1693,471 @@ def customer_storefront_product(slug: str) -> HTMLResponse:
         raise HTTPException(status_code=404, detail="Product page not found")
     d = row_to_dict(row)
     d["kit"] = json.loads(d.pop("kit_json", "{}"))
-    return HTMLResponse(content=render_product_page(d))
+    return HTMLResponse(content=render_product_page(d, pixel_id=_get_active_pixel_id()))
+
+
+@app.get("/lp/{slug}", response_class=HTMLResponse)
+def customer_ad_landing_page(slug: str) -> HTMLResponse:
+    """Dedicated high-converting Homepage for Meta Ads traffic (/lp/{slug})."""
+    with get_conn() as conn:
+        row = conn.execute("SELECT * FROM storefront_listings WHERE slug = ?", (slug,)).fetchone()
+        sm = None
+        if row:
+            sm = conn.execute(
+                "SELECT product_image_url FROM sourcing_matches WHERE listing_slug = ? OR product_name = ? ORDER BY selected DESC, id DESC LIMIT 1",
+                (slug, row_to_dict(row)["product_name"]),
+            ).fetchone()
+    if not row:
+        raise HTTPException(status_code=404, detail="Ad landing page not found")
+    d = row_to_dict(row)
+    d["kit"] = json.loads(d.pop("kit_json", "{}"))
+    supplier_img = row_to_dict(sm).get("product_image_url", "") if sm else ""
+    return HTMLResponse(
+        content=render_ad_landing_page(d, pixel_id=_get_active_pixel_id(), supplier_image_url=supplier_img)
+    )
+
+
+# ---------------------------------------------------------------------------
+# Autonomous Autopilot, Sourcing, Ad Creative Factory, Meta Ads & Stripe Checkout
+# ---------------------------------------------------------------------------
+
+
+class AutopilotConfigPatch(BaseModel):
+    enabled: bool | None = None
+    mode: str | None = None
+    kill_switch: bool | None = None
+    daily_spend_cap: float | None = Field(default=None, ge=10.0, le=50000.0)
+    monthly_spend_cap: float | None = Field(default=None, ge=50.0, le=500000.0)
+    min_qualification_score: int | None = Field(default=None, ge=40, le=100)
+    max_active_products: int | None = Field(default=None, ge=1, le=20)
+    target_geos: list[str] | None = None
+    store_base_url: str | None = None
+    meta_ad_account_id: str | None = None
+    meta_page_id: str | None = None
+    meta_instagram_actor_id: str | None = None
+    meta_pixel_id: str | None = None
+    auto_source_cj: bool | None = None
+    auto_publish_store: bool | None = None
+    auto_generate_creatives: bool | None = None
+    auto_launch_meta: bool | None = None
+    auto_optimize_meta: bool | None = None
+    auto_fulfill_cj: bool | None = None
+
+
+class CJSearchRequest(BaseModel):
+    keyword: str = Field(..., min_length=2, max_length=120)
+    target_geo: str = "DE"
+    product_name: str = ""
+    listing_slug: str = ""
+
+
+class CreateCheckoutRequest(BaseModel):
+    listing_slug: str
+    quantity: int = Field(default=1, ge=1, le=10)
+    utm_source: str = ""
+    utm_campaign: str = ""
+    utm_content: str = ""
+    fbclid: str = ""
+
+
+def _verify_cron_auth(request: Request) -> None:
+    expected = os.environ.get("CRON_SECRET", "").strip()
+    if not expected:
+        raise HTTPException(status_code=503, detail="CRON_SECRET not configured on server")
+    auth = request.headers.get("authorization", "").strip()
+    if auth != f"Bearer {expected}":
+        raise HTTPException(status_code=401, detail="Unauthorized schedule invocation")
+
+
+@app.get("/api/autopilot/status")
+def api_autopilot_status() -> dict[str, Any]:
+    with get_conn() as conn:
+        cfg = get_or_init_autopilot_config(conn)
+        readiness = get_integration_readiness(cfg)
+        runs = []
+        for r in conn.execute("SELECT * FROM autopilot_runs ORDER BY id DESC LIMIT 20").fetchall():
+            d = row_to_dict(r)
+            d["summary"] = json.loads(d.pop("summary_json", "{}"))
+            runs.append(d)
+        actions = []
+        for r in conn.execute("SELECT * FROM autopilot_actions ORDER BY id DESC LIMIT 40").fetchall():
+            d = row_to_dict(r)
+            d["details"] = json.loads(d.pop("details_json", "{}"))
+            actions.append(d)
+        sourcing = [row_to_dict(r) for r in conn.execute("SELECT * FROM sourcing_matches ORDER BY id DESC LIMIT 25").fetchall()]
+        creatives = []
+        for r in conn.execute("SELECT * FROM ad_creatives ORDER BY id DESC LIMIT 40").fetchall():
+            d = row_to_dict(r)
+            d["video_script"] = json.loads(d.pop("video_script_json", "{}"))
+            d["preview_png_url"] = f"/api/creatives/{d['id']}/image.png"
+            creatives.append(d)
+        campaigns = []
+        for r in conn.execute("SELECT * FROM meta_campaigns ORDER BY id DESC LIMIT 25").fetchall():
+            d = row_to_dict(r)
+            d["meta_adset_ids"] = json.loads(d.pop("meta_adset_ids_json", "[]"))
+            d["meta_ad_ids"] = json.loads(d.pop("meta_ad_ids_json", "[]"))
+            d["raw"] = json.loads(d.pop("raw_json", "{}"))
+            campaigns.append(d)
+        orders = []
+        for r in conn.execute("SELECT * FROM storefront_orders ORDER BY id DESC LIMIT 30").fetchall():
+            d = row_to_dict(r)
+            d["shipping_address"] = json.loads(d.pop("shipping_address_json", "{}"))
+            orders.append(d)
+        listings = [
+            {
+                "slug": row_to_dict(r)["slug"],
+                "product_name": row_to_dict(r)["product_name"],
+                "target_geo": row_to_dict(r)["target_geo"],
+                "selling_price": row_to_dict(r)["selling_price"],
+                "currency_symbol": row_to_dict(r)["currency_symbol"],
+                "store_url": f"/store/p/{row_to_dict(r)['slug']}",
+                "landing_page_url": f"/lp/{row_to_dict(r)['slug']}",
+            }
+            for r in conn.execute("SELECT slug, product_name, target_geo, selling_price, currency_symbol FROM storefront_listings ORDER BY id DESC").fetchall()
+        ]
+    return {
+        "config": cfg,
+        "readiness": readiness,
+        "listings": listings,
+        "runs": runs,
+        "actions": actions,
+        "sourcing_matches": sourcing,
+        "creatives": creatives,
+        "meta_campaigns": campaigns,
+        "orders": orders,
+    }
+
+
+@app.patch("/api/autopilot/config")
+def api_update_autopilot_config(req: AutopilotConfigPatch) -> dict[str, Any]:
+    with get_conn() as conn:
+        cfg = update_autopilot_config(conn, req.model_dump(exclude_none=True))
+        readiness = get_integration_readiness(cfg)
+    return {"config": cfg, "readiness": readiness}
+
+
+@app.post("/api/autopilot/run/{cycle}")
+def api_run_autopilot_cycle(cycle: str) -> dict[str, Any]:
+    c = cycle.strip().lower()
+    if c == "discovery":
+        return run_discovery_and_sourcing_cycle(trigger_source="manual")
+    if c == "launch":
+        return run_creative_and_launch_cycle(trigger_source="manual")
+    if c == "optimize":
+        return run_meta_optimizer_cycle(trigger_source="manual")
+    if c == "full":
+        return run_full_autonomous_cycle(trigger_source="manual")
+    raise HTTPException(status_code=400, detail="Cycle must be one of: discovery, launch, optimize, full")
+
+
+@app.post("/api/autopilot/kill-switch")
+def api_autopilot_kill_switch() -> dict[str, Any]:
+    return trigger_emergency_kill_switch()
+
+
+@app.post("/api/autopilot/cron/discovery")
+def api_cron_discovery(request: Request) -> dict[str, Any]:
+    _verify_cron_auth(request)
+    return run_discovery_and_sourcing_cycle(trigger_source="schedule")
+
+
+@app.post("/api/autopilot/cron/launch")
+def api_cron_launch(request: Request) -> dict[str, Any]:
+    _verify_cron_auth(request)
+    return run_creative_and_launch_cycle(trigger_source="schedule")
+
+
+@app.post("/api/autopilot/cron/optimize")
+def api_cron_optimize(request: Request) -> dict[str, Any]:
+    _verify_cron_auth(request)
+    return run_meta_optimizer_cycle(trigger_source="schedule")
+
+
+@app.post("/api/sourcing/cj/search")
+def api_cj_search(req: CJSearchRequest) -> dict[str, Any]:
+    with get_conn() as conn:
+        res = search_cj_products(req.keyword, target_geo=req.target_geo, limit=5, conn=conn)
+        saved = []
+        if res.get("connected") and res.get("matches"):
+            now = utc_now()
+            for idx, m in enumerate(res["matches"]):
+                cur = conn.execute(
+                    """
+                    INSERT INTO sourcing_matches (
+                        keyword, product_name, listing_slug, supplier_source,
+                        cj_pid, cj_vid, supplier_product_name, product_image_url,
+                        cj_unit_price, shipping_cost, shipping_days, warehouse_country,
+                        target_geo, selected, raw_json, created_at
+                    ) VALUES (?, ?, ?, 'cj_dropshipping', ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                    """,
+                    (
+                        req.keyword,
+                        req.product_name or req.keyword,
+                        req.listing_slug,
+                        m["cj_pid"],
+                        m["cj_vid"],
+                        m["supplier_product_name"],
+                        m["product_image_url"],
+                        m["cj_unit_price"],
+                        m["shipping_cost"],
+                        m["shipping_days"],
+                        m["warehouse_country"],
+                        req.target_geo.upper(),
+                        1 if idx == 0 else 0,
+                        json.dumps(m.get("raw") or {}),
+                        now,
+                    ),
+                )
+                saved.append({"id": int(cur.lastrowid or 0), **m})
+        return {**res, "saved_matches": saved}
+
+
+@app.post("/api/creatives/generate/{slug}")
+def api_generate_creatives_for_slug(slug: str) -> dict[str, Any]:
+    with get_conn() as conn:
+        row = conn.execute("SELECT * FROM storefront_listings WHERE slug = ?", (slug,)).fetchone()
+        if not row:
+            raise HTTPException(status_code=404, detail="Storefront listing not found")
+        d = row_to_dict(row)
+        d["kit"] = json.loads(d.pop("kit_json", "{}"))
+        cfg = get_or_init_autopilot_config(conn)
+        sm = conn.execute(
+            "SELECT product_image_url FROM sourcing_matches WHERE listing_slug = ? OR product_name = ? ORDER BY selected DESC, id DESC LIMIT 1",
+            (slug, d["product_name"]),
+        ).fetchone()
+        supplier_img = row_to_dict(sm).get("product_image_url", "") if sm else d["kit"].get("product_image_url", "")
+        pain_rows = [row_to_dict(r)["pain_summary"] for r in conn.execute("SELECT pain_summary FROM pain_points ORDER BY id DESC LIMIT 5").fetchall()]
+        pack = build_4sb_creative_pack(d, base_url=cfg["store_base_url"], pain_points=pain_rows, supplier_image_url=supplier_img)
+
+        conn.execute("DELETE FROM ad_creatives WHERE listing_slug = ? AND status IN ('ready', 'rendering')", (slug,))
+        now = utc_now()
+        created = []
+        for item in pack:
+            cur = conn.execute(
+                """
+                INSERT INTO ad_creatives (
+                    listing_slug, product_name, target_geo, creative_type, angle_name,
+                    hook, primary_text, headline, cta, media_url, render_provider,
+                    render_job_id, video_script_json, status, created_at
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                """,
+                (
+                    item["listing_slug"],
+                    item["product_name"],
+                    item["target_geo"],
+                    item["creative_type"],
+                    item["angle_name"],
+                    item["hook"],
+                    item["primary_text"],
+                    item["headline"],
+                    item["cta"],
+                    item["media_url"],
+                    item["render_provider"],
+                    item["render_job_id"],
+                    json.dumps(item.get("video_script") or {}),
+                    item["status"],
+                    now,
+                ),
+            )
+            cid = int(cur.lastrowid or 0)
+            created.append({"id": cid, "preview_png_url": f"/api/creatives/{cid}/image.png", **item})
+    return {"slug": slug, "count": len(created), "creatives": created}
+
+
+@app.get("/api/creatives/{creative_id}/image.png")
+def api_creative_png(creative_id: int) -> Response:
+    with get_conn() as conn:
+        row = conn.execute("SELECT * FROM ad_creatives WHERE id = ?", (creative_id,)).fetchone()
+        if not row:
+            raise HTTPException(status_code=404, detail="Creative not found")
+        c = row_to_dict(row)
+        listing = conn.execute("SELECT * FROM storefront_listings WHERE slug = ?", (c["listing_slug"],)).fetchone()
+        ld = row_to_dict(listing) if listing else {}
+    sym = ld.get("currency_symbol") or "€"
+    price_val = float(ld.get("selling_price") or 99.0)
+    png = render_static_ad_png(
+        product_name=c["product_name"],
+        hook=c.get("hook") or c["product_name"],
+        headline=c.get("headline") or c["product_name"],
+        price_label=f"{sym}{price_val:.0f} · VAT Included",
+        accent_hex=ld.get("accent_color") or "#115e49",
+        supplier_image_url=c.get("media_url") if str(c.get("media_url") or "").startswith("http") and not str(c.get("media_url") or "").endswith(".mp4") else "",
+    )
+    return Response(content=png, media_type="image/png", headers={"Cache-Control": "public, max-age=3600"})
+
+
+@app.get("/api/creatives/preview/{slug}.png")
+def api_slug_preview_png(slug: str) -> Response:
+    with get_conn() as conn:
+        row = conn.execute("SELECT * FROM storefront_listings WHERE slug = ?", (slug,)).fetchone()
+        if not row:
+            raise HTTPException(status_code=404, detail="Listing not found")
+        ld = row_to_dict(row)
+        kit = json.loads(ld.get("kit_json") or "{}")
+    sym = ld.get("currency_symbol") or "€"
+    png = render_static_ad_png(
+        product_name=ld["product_name"],
+        hook=kit.get("tagline") or f"Upgrade Your Daily {ld['keyword'].title()}",
+        headline=f"{ld['product_name']} · 60-Day Home Trial",
+        price_label=f"{sym}{float(ld['selling_price']):.0f} · VAT Included",
+        accent_hex=ld.get("accent_color") or "#115e49",
+        supplier_image_url=kit.get("product_image_url") or "",
+    )
+    return Response(content=png, media_type="image/png", headers={"Cache-Control": "public, max-age=3600"})
+
+
+@app.post("/api/checkout/create-session")
+def api_create_checkout_session(req: CreateCheckoutRequest, request: Request) -> dict[str, Any]:
+    with get_conn() as conn:
+        row = conn.execute("SELECT * FROM storefront_listings WHERE slug = ?", (req.listing_slug,)).fetchone()
+        if not row:
+            raise HTTPException(status_code=404, detail="Product not found")
+        listing = row_to_dict(row)
+        kit = json.loads(listing.get("kit_json") or "{}")
+        cfg = get_or_init_autopilot_config(conn)
+        sm = conn.execute(
+            "SELECT product_image_url FROM sourcing_matches WHERE listing_slug = ? OR product_name = ? ORDER BY selected DESC, id DESC LIMIT 1",
+            (req.listing_slug, listing["product_name"]),
+        ).fetchone()
+        img_url = row_to_dict(sm).get("product_image_url", "") if sm else kit.get("product_image_url", "")
+
+        order_number = f"NH-{uuid.uuid4().hex[:8].upper()}"
+        base_url = cfg.get("store_base_url") or str(request.base_url).rstrip("/")
+        res = create_stripe_checkout_session(
+            listing=listing,
+            order_number=order_number,
+            quantity=req.quantity,
+            base_url=base_url,
+            utm={
+                "utm_source": req.utm_source,
+                "utm_campaign": req.utm_campaign,
+                "utm_content": req.utm_content,
+                "fbclid": req.fbclid,
+            },
+            product_image_url=img_url,
+        )
+        if not res.get("ok"):
+            return res
+
+        unit_price = float(listing["selling_price"])
+        conn.execute(
+            """
+            INSERT INTO storefront_orders (
+                order_number, stripe_session_id, listing_slug, product_name,
+                quantity, unit_price, total_amount, currency,
+                payment_status, fulfillment_status, utm_source, utm_campaign,
+                utm_content, fbclid, created_at
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, 'pending', 'unfulfilled', ?, ?, ?, ?, ?)
+            """,
+            (
+                order_number,
+                res["session_id"],
+                req.listing_slug,
+                listing["product_name"],
+                req.quantity,
+                unit_price,
+                round(unit_price * req.quantity, 2),
+                res["currency"],
+                req.utm_source,
+                req.utm_campaign,
+                req.utm_content,
+                req.fbclid,
+                utc_now(),
+            ),
+        )
+    return {"ok": True, "order_number": order_number, "checkout_url": res["checkout_url"], "currency": res["currency"]}
+
+
+@app.post("/api/webhooks/stripe")
+async def api_stripe_webhook(request: Request) -> dict[str, Any]:
+    payload = await request.body()
+    sig = request.headers.get("stripe-signature", "")
+    secret = os.environ.get("STRIPE_WEBHOOK_SECRET", "").strip()
+    if secret and not verify_stripe_webhook_signature(payload, sig, secret):
+        raise HTTPException(status_code=400, detail="Invalid Stripe webhook signature")
+
+    event = json.loads(payload.decode("utf-8"))
+    if event.get("type") != "checkout.session.completed":
+        return {"received": True, "ignored": event.get("type")}
+
+    session = (event.get("data") or {}).get("object") or {}
+    meta = session.get("metadata") or {}
+    order_number = meta.get("order_number") or session.get("client_reference_id") or ""
+    if not order_number:
+        return {"received": True, "ignored": "no_order_number"}
+
+    cust = session.get("customer_details") or {}
+    shipping = session.get("shipping_details") or {}
+    addr = shipping.get("address") or cust.get("address") or {}
+    addr_payload = {
+        "line1": addr.get("line1", ""),
+        "line2": addr.get("line2", ""),
+        "city": addr.get("city", ""),
+        "state": addr.get("state", ""),
+        "postal_code": addr.get("postal_code", ""),
+        "country": addr.get("country", "DE"),
+        "phone": cust.get("phone", ""),
+    }
+
+    with get_conn() as conn:
+        row = conn.execute("SELECT * FROM storefront_orders WHERE order_number = ?", (order_number,)).fetchone()
+        if not row:
+            return {"received": True, "ignored": "order_not_found"}
+        order = row_to_dict(row)
+        cfg = get_or_init_autopilot_config(conn)
+
+        conn.execute(
+            """
+            UPDATE storefront_orders
+            SET payment_status = 'paid',
+                stripe_payment_intent = ?,
+                customer_email = ?,
+                customer_name = ?,
+                shipping_address_json = ?
+            WHERE order_number = ?
+            """,
+            (
+                str(session.get("payment_intent") or ""),
+                str(cust.get("email") or ""),
+                str(shipping.get("name") or cust.get("name") or ""),
+                json.dumps(addr_payload),
+                order_number,
+            ),
+        )
+        order["customer_email"] = str(cust.get("email") or "")
+        order["customer_name"] = str(shipping.get("name") or cust.get("name") or "")
+        order["shipping_address"] = addr_payload
+
+        # 1. Fire Meta Conversions API (CAPI) Purchase event
+        pixel_id = resolve_meta_ids(cfg).get("pixel_id") or ""
+        capi_sent = 0
+        if pixel_id:
+            lp_url = f"{cfg['store_base_url'].rstrip('/')}/lp/{order['listing_slug']}"
+            capi_res = send_meta_capi_purchase(pixel_id, order, lp_url)
+            if capi_res.get("sent"):
+                capi_sent = 1
+                conn.execute("UPDATE storefront_orders SET capi_sent = 1 WHERE order_number = ?", (order_number,))
+
+        # 2. Auto-fulfill via CJ Dropshipping API if enabled & mapped
+        cj_status = "unfulfilled"
+        cj_order_id = ""
+        if int(cfg.get("auto_fulfill_cj") or 0) == 1:
+            sm = conn.execute(
+                "SELECT cj_vid FROM sourcing_matches WHERE (listing_slug = ? OR product_name = ?) AND cj_vid != '' ORDER BY selected DESC, id DESC LIMIT 1",
+                (order["listing_slug"], order["product_name"]),
+            ).fetchone()
+            cj_vid = row_to_dict(sm).get("cj_vid", "") if sm else ""
+            if cj_vid:
+                cj_res = create_cj_fulfillment_order(order, cj_vid, conn=conn)
+                if cj_res.get("ok"):
+                    cj_status = "submitted_cj"
+                    cj_order_id = cj_res.get("cj_order_id", "")
+                    conn.execute(
+                        "UPDATE storefront_orders SET fulfillment_status = ?, cj_order_id = ? WHERE order_number = ?",
+                        (cj_status, cj_order_id, order_number),
+                    )
+
+    return {"received": True, "order_number": order_number, "capi_sent": bool(capi_sent), "cj_order_id": cj_order_id}
 
 
 # ---------------------------------------------------------------------------
@@ -1668,3 +2180,4 @@ if FRONTEND_DIST.exists():
         if index_html.exists():
             return FileResponse(str(index_html))
         raise HTTPException(status_code=404, detail="Frontend not built yet")
+

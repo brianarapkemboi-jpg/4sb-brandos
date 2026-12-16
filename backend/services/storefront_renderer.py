@@ -334,19 +334,94 @@ function renderCart(){
   }).join('');
   document.getElementById('cart-total').textContent = sym + total.toFixed(2);
 }
-function demoCheckout(){
+async function demoCheckout(){
   const cart = getCart();
   if(!cart.length) return;
-  document.getElementById('checkout-msg').textContent = 'Storefront preview checkout ready — export to Shopify CSV (in 4SB BrandOS → Storefront & Launch Kits) or connect Stripe/Shop Pay to accept live payments.';
+  const msg = document.getElementById('checkout-msg');
+  msg.textContent = 'Creating secure Stripe Checkout session...';
+  const params = new URLSearchParams(window.location.search);
+  const first = cart[0];
+  try{
+    const res = await fetch('/api/checkout/create-session', {
+      method: 'POST',
+      headers: {'Content-Type': 'application/json'},
+      body: JSON.stringify({
+        listing_slug: first.slug,
+        quantity: first.qty || 1,
+        utm_source: params.get('utm_source') || '',
+        utm_campaign: params.get('utm_campaign') || '',
+        utm_content: params.get('utm_content') || '',
+        fbclid: params.get('fbclid') || ''
+      })
+    });
+    const data = await res.json();
+    if(data.ok && data.checkout_url){
+      if(typeof fbq === 'function'){
+        fbq('track', 'InitiateCheckout', {value: first.price * (first.qty || 1), currency: data.currency || 'EUR'});
+      }
+      window.location.href = data.checkout_url;
+      return;
+    }
+    msg.textContent = data.error || data.detail || 'Stripe Checkout is not connected yet — add STRIPE_SECRET_KEY in Vercel to accept live payments.';
+  }catch(e){
+    msg.textContent = 'Checkout error: ' + (e.message || 'Please try again.');
+  }
 }
 renderCart();
 </script>
 """
 
 
-def _shell_html(title: str, description: str, body_html: str, json_ld: dict[str, Any] | None = None) -> str:
+def _meta_pixel_script(pixel_id: str) -> str:
+    pid = html.escape((pixel_id or "").strip())
+    if not pid:
+        return ""
+    return f"""
+  <script>
+    !function(f,b,e,v,n,t,s){{if(f.fbq)return;n=f.fbq=function(){{n.callMethod?
+    n.callMethod.apply(n,arguments):n.queue.push(arguments)}};if(!f._fbq)f._fbq=n;
+    n.push=n;n.loaded=!0;n.version='2.0';n.queue=[];t=b.createElement(e);t.async=!0;
+    t.src=v;s=b.getElementsByTagName(e)[0];s.parentNode.insertBefore(t,s)}}(window,
+    document,'script','https://connect.facebook.net/en_US/fbevents.js');
+    fbq('init', '{pid}');
+    fbq('track', 'PageView');
+  </script>
+"""
+
+
+def _shell_html(
+    title: str,
+    description: str,
+    body_html: str,
+    json_ld: dict[str, Any] | None = None,
+    pixel_id: str = "",
+    hide_nav_chrome: bool = False,
+) -> str:
     schema_tag = (
         f'<script type="application/ld+json">{json.dumps(json_ld)}</script>' if json_ld else ""
+    )
+    pixel_tag = _meta_pixel_script(pixel_id)
+    header_html = (
+        """
+  <header class="nav">
+    <div class="nav-inner">
+      <a href="/store" class="logo">NordHaus Wellness</a>
+      <div class="nav-actions">
+        <span style="font-size:12.5px;color:#0e5a44;font-weight:700;">✓ 60-Day Home Trial · Secure Checkout</span>
+      </div>
+    </div>
+  </header>"""
+        if hide_nav_chrome
+        else """
+  <header class="nav">
+    <div class="nav-inner">
+      <a href="/store" class="logo">NordHaus Wellness</a>
+      <div class="nav-actions">
+        <a href="/" class="pill-link">← Seller Dashboard</a>
+        <button type="button" class="cart-btn" onclick="toggleCart(true)">Cart (<span id="cart-count">0</span>)</button>
+      </div>
+    </div>
+  </header>"""
     )
     return f"""<!doctype html>
 <html lang="en">
@@ -362,29 +437,22 @@ def _shell_html(title: str, description: str, body_html: str, json_ld: dict[str,
   <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin />
   <link href="https://fonts.googleapis.com/css2?family=Fraunces:opsz,wght@9..144,600&family=JetBrains+Mono:wght@500;700&family=Plus+Jakarta+Sans:wght@400;600;700&display=swap" rel="stylesheet" />
   {schema_tag}
+  {pixel_tag}
   <style>{STORE_CSS}</style>
 </head>
 <body>
   <div class="announce">EU &amp; UK Tracked Delivery · VAT Included at Checkout · 60-Day Comfort Guarantee</div>
-  <header class="nav">
-    <div class="nav-inner">
-      <a href="/store" class="logo">NordHaus Wellness</a>
-      <div class="nav-actions">
-        <a href="/" class="pill-link">← Seller Dashboard</a>
-        <button type="button" class="cart-btn" onclick="toggleCart(true)">Cart (<span id="cart-count">0</span>)</button>
-      </div>
-    </div>
-  </header>
+  {header_html}
   {body_html}
   <footer class="footer">
-    <strong>NordHaus Wellness EU</strong> · Powered by 4SB BrandOS Storefront · EU GPSR Safety &amp; 60-Day Trial Protected · Export directly to Shopify anytime.
+    <strong>NordHaus Wellness EU</strong> · Powered by 4SB BrandOS Autonomous Storefront · EU GPSR Safety &amp; 60-Day Trial Protected.
   </footer>
   {CART_SCRIPT}
 </body>
 </html>"""
 
 
-def render_storefront_index(listings: list[dict[str, Any]]) -> str:
+def render_storefront_index(listings: list[dict[str, Any]], pixel_id: str = "") -> str:
     cards_html = []
     for item in listings:
         kit = item.get("kit", {})
@@ -448,10 +516,11 @@ def render_storefront_index(listings: list[dict[str, Any]]) -> str:
         title="NordHaus Wellness EU — Specialist Evergreen Comfort & Recovery Store",
         description="Shop durable, problem-solving wellness & ergonomic essentials across Europe with VAT-inclusive pricing and a 60-day comfort guarantee.",
         body_html=body,
+        pixel_id=pixel_id,
     )
 
 
-def render_product_page(item: dict[str, Any]) -> str:
+def render_product_page(item: dict[str, Any], pixel_id: str = "") -> str:
     kit = item.get("kit", {})
     seo = kit.get("seo", {})
     sym = html.escape(str(item.get("currency_symbol", "€")))
@@ -559,4 +628,205 @@ def render_product_page(item: dict[str, Any]) -> str:
         description=seo.get("meta_description") or tagline,
         body_html=body,
         json_ld=seo.get("json_ld"),
+        pixel_id=pixel_id,
     )
+
+
+def render_ad_landing_page(item: dict[str, Any], pixel_id: str = "", supplier_image_url: str = "") -> str:
+    """Dedicated high-converting, distraction-free Homepage for Meta Ads traffic (/lp/{slug})."""
+    kit = item.get("kit", {})
+    seo = kit.get("seo", {})
+    sym = html.escape(str(item.get("currency_symbol", "€")))
+    accent = html.escape(str(item.get("accent_color", "#115e49")))
+    name = html.escape(str(item["product_name"]))
+    slug = html.escape(str(item["slug"]))
+    keyword = html.escape(str(item.get("keyword", "")))
+    tagline = html.escape(str(kit.get("tagline", "Engineered for lasting daily relief across Europe.")))
+    country = html.escape(str(kit.get("country_name", item.get("target_geo", "EU"))))
+    price = float(item.get("selling_price") or 99.0)
+    compare = float(item.get("compare_at_price") or round(price * 1.3, 2))
+    savings_pct = max(15, int(round((1 - (price / max(compare, price + 1))) * 100)))
+    benefits = kit.get("benefits", [])
+    faqs = kit.get("faqs", [])
+    img_url = supplier_image_url or kit.get("product_image_url") or ""
+
+    media_html = (
+        f'<img src="{html.escape(img_url)}" alt="{name}" style="width:100%;max-height:360px;object-fit:contain;border-radius:12px;background:#fff;padding:12px;margin-top:16px;" />'
+        if img_url and img_url.startswith("http")
+        else f'<div style="margin-top:20px;padding:24px;border-radius:12px;background:rgba(255,255,255,0.12);border:1px solid rgba(255,255,255,0.2);font-size:13.5px;">✓ Verified EU Batch QC · Direct Brand Edition · Zero Cheap Marketplace Foam</div>'
+    )
+
+    benefits_html = "".join(f"<li style='margin-bottom:10px;font-size:14.5px;'>{html.escape(b)}</li>" for b in benefits)
+    faq_html = "".join(
+        f'<div class="faq-item"><div style="font-weight:700;margin-bottom:4px;">{html.escape(f["q"])}</div><div style="color:var(--muted);font-size:13.5px;">{html.escape(f["a"])}</div></div>'
+        for f in faqs
+    )
+
+    body = f"""
+    <main class="wrap" style="max-width:1040px;">
+      <section class="pdp-grid" style="align-items:stretch;">
+        <div class="pdp-hero-box" style="background: linear-gradient(145deg, {accent}, #121815); min-height: 440px;">
+          <div>
+            <span class="badge">LIMITED LAUNCH OFFER · SAVE {savings_pct}% TODAY</span>
+            <h1 style="font-family:'Fraunces',serif;font-size:36px;margin:14px 0 10px;line-height:1.12;">{name}</h1>
+            <p style="margin:0;opacity:0.92;font-size:15.5px;">{tagline}</p>
+            {media_html}
+          </div>
+          <div style="border-top:1px solid rgba(255,255,255,0.22);padding-top:14px;margin-top:18px;font-size:13px;display:flex;justify-content:space-between;flex-wrap:wrap;gap:8px;">
+            <span>★★★★★ 4.8 / 5.0 (4,800+ EU Buyers)</span>
+            <span>Tracked {country} Delivery · VAT Included</span>
+          </div>
+        </div>
+
+        <div style="background:#fff;border:1px solid var(--border);border-radius:14px;padding:28px;display:flex;flex-direction:column;justify-content:space-between;">
+          <div>
+            <div style="display:flex;align-items:baseline;gap:12px;margin-bottom:8px;">
+              <span style="font-family:'JetBrains Mono',monospace;font-size:34px;font-weight:700;color:{accent};">{sym}{price:.2f}</span>
+              <span style="font-family:'JetBrains Mono',monospace;font-size:17px;color:var(--muted);text-decoration:line-through;">{sym}{compare:.2f}</span>
+              <span class="badge badge-soft">SAVE {savings_pct}%</span>
+            </div>
+            <div style="font-size:12.5px;color:#0e5a44;font-weight:700;margin-bottom:18px;">
+              ✓ {country} VAT Included · No Hidden Customs Fees · 60-Day Home Trial
+            </div>
+
+            <div style="display:flex;gap:10px;align-items:center;margin-bottom:16px;">
+              <label for="lp-qty" style="font-size:13px;font-weight:700;">Quantity:</label>
+              <select id="lp-qty" style="padding:8px 12px;border:1px solid var(--border);border-radius:8px;font-weight:600;">
+                <option value="1">1× Standard Kit ({sym}{price:.2f})</option>
+                <option value="2">2× Household Bundle ({sym}{price*2:.2f})</option>
+                <option value="3">3× Family Pack ({sym}{price*3:.2f})</option>
+              </select>
+            </div>
+
+            <button id="lp-buy-btn" type="button" class="cta" style="font-size:16px;padding:15px 18px;" onclick="lpInstantCheckout()">
+              Buy Now — Secure Instant Checkout →
+            </button>
+            <div id="lp-checkout-status" style="margin-top:10px;font-size:12.5px;color:#0e5a44;font-weight:600;"></div>
+
+            <div class="trust-strip" style="margin-top:16px;">
+              <div class="trust-cell">🔒 Stripe Encrypted</div>
+              <div class="trust-cell">🚚 Fast Tracked EU</div>
+              <div class="trust-cell">🛡️ 60-Day Guarantee</div>
+            </div>
+
+            <h2 style="font-family:'Fraunces',serif;font-size:19px;margin:22px 0 10px;">Why {name} Beats Generic {keyword.title()}s</h2>
+            <ul style="margin:0 0 0 18px;padding:0;">{benefits_html}</ul>
+          </div>
+        </div>
+      </section>
+
+      <section style="background:#fff;border:1px solid var(--border);border-radius:14px;padding:28px;margin-top:26px;">
+        <h2 style="font-family:'Fraunces',serif;font-size:22px;margin:0 0 14px;">Us vs. Cheap Generic Alternatives</h2>
+        <div style="overflow-x:auto;">
+          <table style="width:100%;border-collapse:collapse;font-size:14px;">
+            <thead>
+              <tr style="border-bottom:2px solid var(--border);text-align:left;">
+                <th style="padding:10px;">Feature</th>
+                <th style="padding:10px;color:{accent};">NordHaus {name}</th>
+                <th style="padding:10px;color:var(--muted);">Cheap Marketplace Knockoffs</th>
+              </tr>
+            </thead>
+            <tbody>
+              <tr style="border-bottom:1px solid var(--border);"><td style="padding:10px;font-weight:600;">Build &amp; Longevity</td><td style="padding:10px;color:#0e5a44;font-weight:600;">✓ Daily-use grade · Holds shape</td><td style="padding:10px;color:var(--muted);">✗ Flattens or breaks in 2 weeks</td></tr>
+              <tr style="border-bottom:1px solid var(--border);"><td style="padding:10px;font-weight:600;">European VAT &amp; Duties</td><td style="padding:10px;color:#0e5a44;font-weight:600;">✓ 100% Included upfront</td><td style="padding:10px;color:var(--muted);">✗ Surprise customs delays</td></tr>
+              <tr><td style="padding:10px;font-weight:600;">Home Trial Guarantee</td><td style="padding:10px;color:#0e5a44;font-weight:600;">✓ 60-Day Risk-Free Trial</td><td style="padding:10px;color:var(--muted);">✗ Difficult international returns</td></tr>
+            </tbody>
+          </table>
+        </div>
+      </section>
+
+      <section style="background:#fff;border:1px solid var(--border);border-radius:14px;padding:28px;margin-top:26px;">
+        <h2 style="font-family:'Fraunces',serif;font-size:22px;margin:0 0 8px;">Questions Before You Order</h2>
+        {faq_html}
+      </section>
+    </main>
+    <script>
+      if(typeof fbq === 'function'){{
+        fbq('track', 'ViewContent', {{content_ids: [{json.dumps(slug)}], content_name: {json.dumps(str(item["product_name"]))}, value: {price:.2f}, currency: 'EUR'}});
+      }}
+      async function lpInstantCheckout(){{
+        const btn = document.getElementById('lp-buy-btn');
+        const status = document.getElementById('lp-checkout-status');
+        const qty = Number(document.getElementById('lp-qty').value || 1);
+        const params = new URLSearchParams(window.location.search);
+        btn.disabled = true;
+        btn.textContent = 'Opening Secure Checkout...';
+        status.textContent = '';
+        try {{
+          const res = await fetch('/api/checkout/create-session', {{
+            method: 'POST',
+            headers: {{'Content-Type': 'application/json'}},
+            body: JSON.stringify({{
+              listing_slug: {json.dumps(slug)},
+              quantity: qty,
+              utm_source: params.get('utm_source') || 'direct_lp',
+              utm_campaign: params.get('utm_campaign') || '',
+              utm_content: params.get('utm_content') || '',
+              fbclid: params.get('fbclid') || ''
+            }})
+          }});
+          const data = await res.json();
+          if(data.ok && data.checkout_url){{
+            if(typeof fbq === 'function'){{
+              fbq('track', 'InitiateCheckout', {{content_ids: [{json.dumps(slug)}], value: {price:.2f} * qty, currency: data.currency || 'EUR'}});
+            }}
+            window.location.href = data.checkout_url;
+            return;
+          }}
+          status.textContent = data.error || data.detail || 'Add STRIPE_SECRET_KEY in Vercel to enable live Stripe Checkout.';
+        }} catch(e) {{
+          status.textContent = 'Checkout error: ' + (e.message || 'Please try again.');
+        }} finally {{
+          btn.disabled = false;
+          btn.textContent = 'Buy Now — Secure Instant Checkout →';
+        }}
+      }}
+    </script>
+    """
+    return _shell_html(
+        title=f"{item['product_name']} — Official EU Offer ({savings_pct}% Off)",
+        description=seo.get("meta_description") or tagline,
+        body_html=body,
+        json_ld=seo.get("json_ld"),
+        pixel_id=pixel_id,
+        hide_nav_chrome=True,
+    )
+
+
+def render_order_success_page(order: dict[str, Any] | None, order_number: str = "", pixel_id: str = "") -> str:
+    ord_no = html.escape(str((order or {}).get("order_number") or order_number or "Confirmed"))
+    prod = html.escape(str((order or {}).get("product_name") or "Your NordHaus Wellness Order"))
+    total = float((order or {}).get("total_amount") or 0.0)
+    currency = html.escape(str((order or {}).get("currency") or "EUR"))
+    fulfillment = html.escape(str((order or {}).get("fulfillment_status") or "processing"))
+
+    body = f"""
+    <main class="wrap" style="max-width:720px;">
+      <section style="background:#fff;border:1px solid var(--border);border-radius:14px;padding:36px;text-align:center;">
+        <div style="font-size:44px;margin-bottom:8px;">✅</div>
+        <h1 style="font-family:'Fraunces',serif;font-size:30px;margin:0 0 10px;">Order Confirmed!</h1>
+        <p style="color:var(--muted);margin:0 0 22px;">Thank you for ordering from NordHaus Wellness EU. Your tracked dispatch is being prepared automatically.</p>
+        <div style="background:var(--subtle);border-radius:10px;padding:18px;text-align:left;font-size:14px;margin-bottom:24px;">
+          <div><strong>Order Number:</strong> <span style="font-family:'JetBrains Mono',monospace;">{ord_no}</span></div>
+          <div style="margin-top:6px;"><strong>Item:</strong> {prod}</div>
+          <div style="margin-top:6px;"><strong>Total Paid:</strong> {currency} {total:.2f} (VAT Included)</div>
+          <div style="margin-top:6px;"><strong>Fulfillment Status:</strong> {fulfillment}</div>
+        </div>
+        <a href="/store" class="cta" style="max-width:280px;margin:0 auto;">Continue Shopping →</a>
+      </section>
+    </main>
+    <script>
+      if(typeof fbq === 'function'){{
+        fbq('track', 'Purchase', {{value: {total:.2f}, currency: {json.dumps(currency)}}}, {{eventID: {json.dumps(ord_no)}}});
+      }}
+      localStorage.removeItem('brandos_store_cart_v1');
+    </script>
+    """
+    return _shell_html(
+        title=f"Order Confirmed ({ord_no}) | NordHaus Wellness EU",
+        description="Thank you for your order.",
+        body_html=body,
+        pixel_id=pixel_id,
+        hide_nav_chrome=True,
+    )
+

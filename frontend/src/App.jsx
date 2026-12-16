@@ -2,6 +2,7 @@ import React, { useState } from 'react';
 import {
   Activity,
   BarChart3,
+  Bot,
   Calculator,
   Compass,
   Menu,
@@ -13,6 +14,7 @@ import {
   X,
 } from 'lucide-react';
 import OverviewCommand from './components/OverviewCommand';
+import AutopilotView from './components/AutopilotView';
 import EvergreenRadar from './components/EvergreenRadar';
 import NicheTrendsLab from './components/NicheTrendsLab';
 import PainPointMiner from './components/PainPointMiner';
@@ -30,6 +32,14 @@ const NAV_ITEMS = [
     icon: Compass,
     title: '4SB BrandOS Command Center',
     desc: 'End-to-end Test-to-Brand European e-commerce system modeled on Shavaan Singh (4SB) & Supply Handlers.',
+  },
+  {
+    id: 'autopilot',
+    label: 'Autopilot Engine',
+    step: 'AUTO',
+    icon: Bot,
+    title: 'Autonomous Commerce & Meta Ads Autopilot',
+    desc: 'Hands-off daily discovery, CJ Dropshipping sourcing, /store + /lp publishing, ad/video factory, Meta ABO launch & 4SB auto-kill/scale.',
   },
   {
     id: 'radar',
@@ -199,6 +209,9 @@ export default function App() {
         <main className="content-container">
           {activeTab === 'overview' && (
             <OverviewCommand onNavigate={handleNavigate} refreshKey={refreshKey} />
+          )}
+          {activeTab === 'autopilot' && (
+            <AutopilotView onNotify={showNotify} onDataChanged={() => setRefreshKey((k) => k + 1)} />
           )}
           {activeTab === 'radar' && (
             <EvergreenRadar onNotify={showNotify} onDataChanged={() => setRefreshKey((k) => k + 1)} />

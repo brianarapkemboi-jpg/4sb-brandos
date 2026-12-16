@@ -235,4 +235,32 @@ export const api = {
       body: JSON.stringify(payload),
     }),
   deleteStorefrontListing: (id) => request(`/storefront/listings/${id}`, { method: 'DELETE' }),
+
+  // Autonomous Autopilot, Meta Ads API, CJ Sourcing & Creative Factory
+  getAutopilotStatus: () => request('/autopilot/status'),
+  patchAutopilotConfig: (payload) =>
+    request('/autopilot/config', {
+      method: 'PATCH',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify(payload),
+    }),
+  runAutopilotCycle: (cycle) =>
+    request(`/autopilot/run/${cycle}`, {
+      method: 'POST',
+    }),
+  triggerKillSwitch: () =>
+    request('/autopilot/kill-switch', {
+      method: 'POST',
+    }),
+  searchCjSuppliers: (payload) =>
+    request('/sourcing/cj/search', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify(payload),
+    }),
+  generateCreatives: (slug) =>
+    request(`/creatives/generate/${encodeURIComponent(slug)}`, {
+      method: 'POST',
+    }),
 };
+
