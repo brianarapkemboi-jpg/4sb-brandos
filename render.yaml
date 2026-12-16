@@ -1,0 +1,10 @@
+services:
+  - type: web
+    name: 4sb-brandos
+    runtime: docker
+    plan: free
+    envVars:
+      - key: META_API_VERSION
+        value: v27.0
+      - key: TRENDS_REFERENCE_KEYWORD
+        value: water bottle
