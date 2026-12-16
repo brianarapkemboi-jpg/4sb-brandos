@@ -10,19 +10,7 @@
   },
   "rewrites": [
     {
-      "source": "/api/(.*)",
-      "destination": "/api/index.py"
-    },
-    {
-      "source": "/store",
-      "destination": "/api/index.py"
-    },
-    {
-      "source": "/store/(.*)",
-      "destination": "/api/index.py"
-    },
-    {
-      "source": "/((?!assets/|favicon\\.svg|vite\\.svg).*)",
+      "source": "/((?!api/|api$|store/|store$|assets/|favicon\\.svg|vite\\.svg).*)",
       "destination": "/index.html"
     }
   ]
