@@ -46,3 +46,12 @@ cd ../backend && uvicorn main:app --host 0.0.0.0 --port 8000
 # 3. Run backend tests
 python3 backend/tests/test_engines.py
 ```
+
+## Deploying on Vercel + Supabase (Recommended)
+
+1. In **Supabase**, open your project → **Connect** → **Transaction pooler** (port `6543`, IPv4-compatible for Vercel) and copy the `postgresql://...` URI (replacing `[YOUR-PASSWORD]`).
+2. Import this repository in **Vercel** (uses `vercel.json` + `api/index.py` + root `requirements.txt` automatically).
+3. Add environment variable `DATABASE_URL` with your Supabase Transaction Pooler URI (and optionally `META_AD_LIBRARY_TOKEN` whenever ready).
+4. Deploy! Tables and initial starter data auto-initialize on the first request (or you can run `supabase/schema.sql` directly in the Supabase SQL Editor).
+5. Verify `/api/health` returns `"database": "supabase_postgres"`, then open `/` (Seller Command Center) and `/store` (Live Customer Storefront).
+

@@ -233,6 +233,90 @@ def test_fastapi_v2_end_to_end():
     assert slug in r_csv.text
 
 
+def test_postgres_adapter_and_vercel_entrypoint():
+    from database import _PgConnWrapper, _scalar_count, adapt_sql_for_postgres
+
+    # 1. SQL translation checks
+    ddl = adapt_sql_for_postgres("CREATE TABLE t (id INTEGER PRIMARY KEY AUTOINCREMENT, name TEXT)")
+    assert "SERIAL PRIMARY KEY" in ddl
+    assert "AUTOINCREMENT" not in ddl
+
+    ins_ignore = adapt_sql_for_postgres("INSERT OR IGNORE INTO radar_watchlist (keyword) VALUES (?)")
+    assert ins_ignore == "INSERT INTO radar_watchlist (keyword) VALUES (%s) ON CONFLICT DO NOTHING"
+
+    upsert = adapt_sql_for_postgres(
+        "INSERT INTO storefront_listings (slug, product_name) VALUES (?, ?) ON CONFLICT(slug) DO UPDATE SET product_name = excluded.product_name"
+    )
+    assert "%s, %s" in upsert and "ON CONFLICT(slug) DO UPDATE" in upsert
+
+    # 2. Dict row vs tuple row scalar count
+    assert _scalar_count({"count": 7}) == 7
+    assert _scalar_count((12,)) == 12
+
+    # 3. Mock _PgConnWrapper verifies RETURNING id behavior
+    executed_queries = []
+
+    class FakePgCursor:
+        rowcount = 1
+
+        def execute(self, sql, params=()):
+            executed_queries.append((sql, params))
+
+        def fetchone(self):
+            return {"id": 42}
+
+        def fetchall(self):
+            return []
+
+    class FakePgConn:
+        def cursor(self):
+            return FakePgCursor()
+
+        def commit(self):
+            pass
+
+        def rollback(self):
+            pass
+
+        def close(self):
+            pass
+
+    wrapper = _PgConnWrapper(FakePgConn())
+    c1 = wrapper.execute("INSERT INTO products (name) VALUES (?)", ("Demo",))
+    assert c1.lastrowid == 42
+    assert executed_queries[-1][0].endswith("RETURNING id")
+
+    c2 = wrapper.execute("INSERT INTO system_settings (key, value, updated_at) VALUES (?, ?, ?)", ("k", "v", "now"))
+    assert c2.lastrowid is None
+    assert "RETURNING" not in executed_queries[-1][0]
+
+    c3 = wrapper.execute("INSERT OR IGNORE INTO radar_watchlist (keyword) VALUES (?)", ("demo",))
+    assert c3.lastrowid is None
+    assert "ON CONFLICT DO NOTHING" in executed_queries[-1][0]
+
+    # 4. Vercel ASGI entrypoint import & cold-start health check
+    import importlib.util
+    from fastapi.testclient import TestClient
+
+    root_dir = Path(__file__).resolve().parent.parent.parent
+    spec = importlib.util.spec_from_file_location("vercel_api_index", root_dir / "api" / "index.py")
+    mod = importlib.util.module_from_spec(spec)
+    assert spec and spec.loader
+    spec.loader.exec_module(mod)
+
+    client = TestClient(mod.app)
+    r_health = client.get("/api/health")
+    assert r_health.status_code == 200
+    h = r_health.json()
+    assert h["status"] == "ok"
+    assert h["database"] in ("sqlite", "supabase_postgres")
+    assert h["products_count"] >= 1
+
+    r_store = client.get("/store")
+    assert r_store.status_code == 200
+    assert "NordHaus" in r_store.text
+
+
 if __name__ == "__main__":
     test_meta_api_version_centralized()
     test_eu_germany_profit_waterfall_exact()
@@ -241,4 +325,6 @@ if __name__ == "__main__":
     test_4sb_blueprint_and_meta_csv()
     test_complaint_miner_kill_card_and_learning_loop()
     test_fastapi_v2_end_to_end()
-    print("ALL 7 V2 ENGINE & FULL-STACK API TESTS PASSED!")
+    test_postgres_adapter_and_vercel_entrypoint()
+    print("ALL 8 V2 ENGINE, POSTGRES ADAPTER & VERCEL ASGI TESTS PASSED!")
+

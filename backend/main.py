@@ -20,7 +20,7 @@ from config import (
     load_runtime_settings,
     save_runtime_setting,
 )
-from database import get_conn, init_db, row_to_dict, utc_now
+from database import _scalar_count, get_conn, init_db, is_postgres, row_to_dict, utc_now
 from services.compliance_engine import evaluate_eu_compliance
 from services.intelligence_engine import (
     calibrate_scoring_weights,
@@ -56,10 +56,14 @@ FRONTEND_DIST = BASE_DIR / "frontend" / "dist"
 SAMPLE_CSV_PATH = BASE_DIR / "sample_data" / "sample_meta_ads_export.csv"
 SAMPLE_EU_ADS_PATH = BASE_DIR / "sample_data" / "sample_meta_eu_ads.csv"
 
+_DB_BOOTSTRAPPED = False
+
 
 def _seed_storefront_if_empty() -> None:
     with get_conn() as conn:
-        cnt = conn.execute("SELECT COUNT(*) FROM storefront_listings").fetchone()[0]
+        if is_postgres():
+            conn.execute("SELECT pg_advisory_xact_lock(485002)")
+        cnt = _scalar_count(conn.execute("SELECT COUNT(*) FROM storefront_listings").fetchone())
         if cnt > 0:
             return
         defaults = [
@@ -111,10 +115,18 @@ def _seed_storefront_if_empty() -> None:
             )
 
 
-@asynccontextmanager
-async def lifespan(_app: FastAPI):
+def _ensure_db_bootstrapped() -> None:
+    global _DB_BOOTSTRAPPED
+    if _DB_BOOTSTRAPPED:
+        return
     init_db(seed=True)
     _seed_storefront_if_empty()
+    _DB_BOOTSTRAPPED = True
+
+
+@asynccontextmanager
+async def lifespan(_app: FastAPI):
+    _ensure_db_bootstrapped()
     yield
 
 
@@ -131,6 +143,12 @@ app.add_middleware(
     allow_methods=["*"],
     allow_headers=["*"],
 )
+
+
+@app.middleware("http")
+async def ensure_serverless_db_ready(request, call_next):
+    _ensure_db_bootstrapped()
+    return await call_next(request)
 
 
 # ---------------------------------------------------------------------------
@@ -282,8 +300,13 @@ class SampleAnalyzeRequest(BaseModel):
 @app.get("/api/health")
 def health_check() -> dict[str, Any]:
     with get_conn() as conn:
-        products_count = conn.execute("SELECT COUNT(*) FROM products").fetchone()[0]
-    return {"status": "ok", "system": "4SB BrandOS", "products_count": products_count}
+        products_count = _scalar_count(conn.execute("SELECT COUNT(*) FROM products").fetchone())
+    return {
+        "status": "ok",
+        "system": "4SB BrandOS",
+        "database": "supabase_postgres" if is_postgres() else "sqlite",
+        "products_count": products_count,
+    }
 
 
 @app.get("/api/overview")

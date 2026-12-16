@@ -1,30 +1,155 @@
-"""SQLite database initialization, schema, and seed data for 4SB BrandOS."""
+"""Dual-backend database layer: Supabase PostgreSQL (via DATABASE_URL) + local SQLite fallback."""
 
 from __future__ import annotations
 
 import json
 import os
+import re
 import sqlite3
 from contextlib import contextmanager
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, Iterator
 
-DB_PATH = Path(
-    os.environ.get(
-        "ECOM_4SB_DB_PATH",
-        str(Path(__file__).resolve().parent / "ecom_4sb.db"),
-    )
+DATABASE_URL = os.environ.get("DATABASE_URL", "").strip()
+
+# On read-only serverless runtimes (e.g. Vercel without DATABASE_URL), store fallback SQLite in /tmp
+_default_sqlite_path = (
+    "/tmp/ecom_4sb.db"
+    if os.environ.get("VERCEL") or os.environ.get("AWS_LAMBDA_FUNCTION_NAME")
+    else str(Path(__file__).resolve().parent / "ecom_4sb.db")
 )
+
+DB_PATH = Path(os.environ.get("ECOM_4SB_DB_PATH", _default_sqlite_path))
+
+
+def is_postgres() -> bool:
+    url = os.environ.get("DATABASE_URL", "").strip()
+    return url.startswith("postgres://") or url.startswith("postgresql://")
+
+
+def get_database_url() -> str:
+    url = os.environ.get("DATABASE_URL", "").strip()
+    if url.startswith("postgres://"):
+        url = "postgresql://" + url[len("postgres://") :]
+    return url
 
 
 def utc_now() -> str:
     return datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
 
 
+def adapt_sql_for_postgres(sql: str) -> str:
+    """Translate SQLite-flavored SQL statements to valid PostgreSQL syntax."""
+    out = sql.strip()
+    # Replace parameter placeholders ? -> %s
+    out = out.replace("?", "%s")
+    # AUTOINCREMENT -> SERIAL
+    out = re.sub(r"INTEGER\s+PRIMARY\s+KEY\s+AUTOINCREMENT", "SERIAL PRIMARY KEY", out, flags=re.IGNORECASE)
+    # INSERT OR IGNORE INTO ... -> INSERT INTO ... ON CONFLICT DO NOTHING
+    if re.match(r"^\s*INSERT\s+OR\s+IGNORE\s+INTO\b", out, flags=re.IGNORECASE):
+        out = re.sub(r"^\s*INSERT\s+OR\s+IGNORE\s+INTO\b", "INSERT INTO", out, flags=re.IGNORECASE)
+        if "ON CONFLICT" not in out.upper():
+            out = out.rstrip(";") + " ON CONFLICT DO NOTHING"
+    return out
+
+
+class _PgCursorWrapper:
+    """Thin cursor adapter matching sqlite3.Cursor (rowcount, lastrowid, fetchone, fetchall)."""
+
+    def __init__(self, cur: Any, lastrowid: int | None = None):
+        self._cur = cur
+        self.lastrowid = lastrowid
+        self.rowcount = cur.rowcount
+
+    def fetchone(self) -> Any:
+        return self._cur.fetchone()
+
+    def fetchall(self) -> list[Any]:
+        return self._cur.fetchall()
+
+
+class _PgConnWrapper:
+    """Thin connection adapter so existing sqlite3-style queries run seamlessly on Supabase Postgres."""
+
+    def __init__(self, pg_conn: Any):
+        self._conn = pg_conn
+
+    def execute(self, sql: str, params: tuple[Any, ...] | list[Any] | None = None) -> _PgCursorWrapper:
+        pg_sql = adapt_sql_for_postgres(sql)
+        is_insert = bool(re.match(r"^\s*INSERT\s+INTO\b", pg_sql, flags=re.IGNORECASE))
+        wants_id = (
+            is_insert
+            and "RETURNING" not in pg_sql.upper()
+            and "system_settings" not in pg_sql.lower()
+            and "ON CONFLICT DO NOTHING" not in pg_sql.upper()
+        )
+        cur = self._conn.cursor()
+        if wants_id:
+            pg_sql_ret = pg_sql.rstrip(";") + " RETURNING id"
+            cur.execute(pg_sql_ret, params or ())
+            row = cur.fetchone()
+            last_id = None
+            if row:
+                last_id = row["id"] if isinstance(row, dict) else row[0]
+            return _PgCursorWrapper(cur, lastrowid=last_id)
+        cur.execute(pg_sql, params or ())
+        return _PgCursorWrapper(cur, lastrowid=None)
+
+    def executemany(self, sql: str, seq_of_params: list[tuple[Any, ...]]) -> None:
+        pg_sql = adapt_sql_for_postgres(sql)
+        cur = self._conn.cursor()
+        cur.executemany(pg_sql, seq_of_params)
+
+    def executescript(self, script_sql: str) -> None:
+        pg_script = adapt_sql_for_postgres(script_sql)
+        statements = [s.strip() for s in pg_script.split(";") if s.strip()]
+        cur = self._conn.cursor()
+        for stmt in statements:
+            cur.execute(stmt)
+
+    def commit(self) -> None:
+        self._conn.commit()
+
+    def rollback(self) -> None:
+        self._conn.rollback()
+
+    def close(self) -> None:
+        self._conn.close()
+
+
+def _open_postgres_connection() -> _PgConnWrapper:
+    url = get_database_url()
+    # Support psycopg (v3) or psycopg2 transparently
+    try:
+        import psycopg
+        from psycopg.rows import dict_row
+
+        conn = psycopg.connect(url, row_factory=dict_row, prepare_threshold=None)
+        return _PgConnWrapper(conn)
+    except ImportError:
+        import psycopg2
+        import psycopg2.extras
+
+        conn = psycopg2.connect(url, cursor_factory=psycopg2.extras.RealDictCursor)
+        return _PgConnWrapper(conn)
+
+
 @contextmanager
-def get_conn(db_path: Path | None = None) -> Iterator[sqlite3.Connection]:
-    path = db_path or DB_PATH
+def get_conn(db_path: Path | None = None) -> Iterator[Any]:
+    if is_postgres() and db_path is None:
+        conn = _open_postgres_connection()
+        try:
+            yield conn
+            conn.commit()
+        except Exception:
+            conn.rollback()
+            raise
+        finally:
+            conn.close()
+        return
+
+    path = db_path or Path(os.environ.get("ECOM_4SB_DB_PATH", str(DB_PATH)))
     path.parent.mkdir(parents=True, exist_ok=True)
     conn = sqlite3.connect(str(path), check_same_thread=False)
     conn.row_factory = sqlite3.Row
@@ -224,14 +349,22 @@ DEFAULT_RADAR_WATCHLIST = [
 ]
 
 
+def _scalar_count(row: Any) -> int:
+    if isinstance(row, dict):
+        return int(next(iter(row.values())))
+    return int(row[0])
+
+
 def init_db(db_path: Path | None = None, seed: bool = True) -> None:
     with get_conn(db_path) as conn:
+        if is_postgres() and db_path is None:
+            conn.execute("SELECT pg_advisory_xact_lock(485001)")
         conn.executescript(SCHEMA_SQL)
         if seed:
-            count = conn.execute("SELECT COUNT(*) FROM products").fetchone()[0]
+            count = _scalar_count(conn.execute("SELECT COUNT(*) FROM products").fetchone())
             if count == 0:
                 _seed_initial_data(conn)
-            wl_count = conn.execute("SELECT COUNT(*) FROM radar_watchlist").fetchone()[0]
+            wl_count = _scalar_count(conn.execute("SELECT COUNT(*) FROM radar_watchlist").fetchone())
             if wl_count == 0:
                 now = utc_now()
                 conn.executemany(
@@ -243,7 +376,7 @@ def init_db(db_path: Path | None = None, seed: bool = True) -> None:
                 )
 
 
-def _seed_initial_data(conn: sqlite3.Connection) -> None:
+def _seed_initial_data(conn: Any) -> None:
     now = utc_now()
 
     sample_series_1 = [
@@ -400,7 +533,7 @@ def _seed_initial_data(conn: sqlite3.Connection) -> None:
                 1,
                 0,
                 90,
-                "Exact Shavaan pricing formula: ($22 + $10 + $20) x 2 = $104. Launching 4SB $70/day ABO test in DE/NL.",
+                "Exact Shavaan pricing formula: (€22 + €10 + €20) x 2 = €104. Launching 4SB €70/day ABO test in DE/NL.",
                 now,
             ),
             (
@@ -457,7 +590,7 @@ def _seed_initial_data(conn: sqlite3.Connection) -> None:
                 "Desk Workers 35-55 Lumbar Support",
                 "GB",
                 "https://example-competitor-uk.com",
-                "https://www.facebook.com/ads/library/?active_status=active&ad_type=all&country=GB&q=lumbar+support+pillow",
+                "https://www.facebook.com/ads/library/?active_status=all&ad_type=all&country=GB&q=lumbar+support+pillow",
                 74,
                 "30% Off Spring Posture Bundle + Free 60-Day Trial",
                 65,
@@ -471,5 +604,5 @@ def _seed_initial_data(conn: sqlite3.Connection) -> None:
     )
 
 
-def row_to_dict(row: sqlite3.Row) -> dict[str, Any]:
+def row_to_dict(row: Any) -> dict[str, Any]:
     return dict(row)
