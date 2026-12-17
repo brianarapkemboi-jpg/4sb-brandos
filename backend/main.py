@@ -42,7 +42,14 @@ from services.cj_sourcing_engine import (
     search_cj_products,
 )
 from services.compliance_engine import evaluate_eu_compliance
-from services.creative_factory import build_4sb_creative_pack, render_static_ad_png
+from services.creative_factory import (
+    build_4sb_creative_pack,
+    handle_fal_video_completed,
+    render_static_ad_png,
+    sync_pending_video_renders,
+    trigger_video_render_for_creative,
+)
+from services.video_pipeline import verify_webhook_token
 from services.intelligence_engine import (
     calibrate_scoring_weights,
     generate_kill_test_card,
@@ -1962,6 +1969,74 @@ def api_generate_creatives_for_slug(slug: str) -> dict[str, Any]:
             cid = int(cur.lastrowid or 0)
             created.append({"id": cid, "preview_png_url": f"/api/creatives/{cid}/image.png", **item})
     return {"slug": slug, "count": len(created), "creatives": created}
+
+
+class RenderVideoRequest(BaseModel):
+    prefer_mode: str = "auto"
+
+
+@app.post("/api/creatives/{creative_id}/render-video")
+def api_render_video_creative(creative_id: int, req: RenderVideoRequest | None = None) -> dict[str, Any]:
+    """Trigger Option A pay-as-you-go 9:16 MP4 ad render via fal.ai + Shotstack."""
+    mode = (req.prefer_mode if req else "auto") or "auto"
+    with get_conn() as conn:
+        cfg = get_or_init_autopilot_config(conn)
+        return trigger_video_render_for_creative(conn, creative_id, base_url=cfg["store_base_url"], prefer_mode=mode)
+
+
+@app.post("/api/creatives/sync-renders")
+def api_sync_video_renders() -> dict[str, Any]:
+    """Poll pending fal.ai and Shotstack renders and advance finished videos to ready."""
+    with get_conn() as conn:
+        cfg = get_or_init_autopilot_config(conn)
+        return sync_pending_video_renders(conn, base_url=cfg["store_base_url"])
+
+
+@app.post("/api/webhooks/fal")
+async def api_fal_webhook(request: Request, creative_id: int = 0, token: str = "") -> dict[str, Any]:
+    """Receive fal.ai completion webhook and automatically chain into Shotstack (voiceover + captions)."""
+    if creative_id <= 0 or not verify_webhook_token(creative_id, token):
+        raise HTTPException(status_code=401, detail="Invalid fal.ai webhook token")
+    body = await request.json()
+    payload = body.get("payload") if isinstance(body.get("payload"), dict) else body
+    video_obj = (payload or {}).get("video") or ((payload or {}).get("data") or {}).get("video") or {}
+    video_url = str(video_obj.get("url") or "")
+    with get_conn() as conn:
+        cfg = get_or_init_autopilot_config(conn)
+        res = handle_fal_video_completed(conn, creative_id, video_url, base_url=cfg["store_base_url"])
+    return {"received": True, "creative_id": creative_id, **res}
+
+
+@app.post("/api/webhooks/shotstack")
+async def api_shotstack_webhook(request: Request, creative_id: int = 0, token: str = "") -> dict[str, Any]:
+    """Receive Shotstack completion webhook and mark the hosted 9:16 MP4 ad creative ready for Meta Ads."""
+    if creative_id <= 0 or not verify_webhook_token(creative_id, token):
+        raise HTTPException(status_code=401, detail="Invalid Shotstack webhook token")
+    body = await request.json()
+    status = str(body.get("status") or "").lower()
+    video_url = str(body.get("url") or "")
+    with get_conn() as conn:
+        row = conn.execute("SELECT video_script_json FROM ad_creatives WHERE id = ?", (creative_id,)).fetchone()
+        if not row:
+            return {"received": True, "ignored": "creative_not_found"}
+        script_obj = json.loads(row_to_dict(row).get("video_script_json") or "{}")
+        meta = script_obj.get("render_meta") or {}
+        if status == "done" and video_url:
+            meta["stage"] = "completed"
+            script_obj["render_meta"] = meta
+            conn.execute(
+                "UPDATE ad_creatives SET media_url = ?, video_script_json = ?, status = 'ready' WHERE id = ?",
+                (video_url, json.dumps(script_obj), creative_id),
+            )
+            return {"received": True, "creative_id": creative_id, "status": "ready", "media_url": video_url}
+        meta["stage"] = f"shotstack_{status or 'failed'}"
+        meta["error"] = str(body.get("error") or "")
+        script_obj["render_meta"] = meta
+        conn.execute(
+            "UPDATE ad_creatives SET video_script_json = ?, status = 'ready' WHERE id = ?",
+            (json.dumps(script_obj), creative_id),
+        )
+    return {"received": True, "creative_id": creative_id, "status": status}
 
 
 @app.get("/api/creatives/{creative_id}/image.png")

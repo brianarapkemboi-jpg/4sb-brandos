@@ -10,7 +10,12 @@ from database import _scalar_count, get_conn, is_postgres, row_to_dict, utc_now
 from services.checkout_engine import stripe_status
 from services.cj_sourcing_engine import cj_is_configured, search_cj_products
 from services.compliance_engine import evaluate_eu_compliance
-from services.creative_factory import build_4sb_creative_pack, creative_providers_status
+from services.creative_factory import (
+    build_4sb_creative_pack,
+    creative_providers_status,
+    sync_pending_video_renders,
+    trigger_video_render_for_creative,
+)
 from services.meta_ads_api import (
     meta_marketing_status,
     pause_all_managed_campaigns,
@@ -423,12 +428,17 @@ def run_creative_and_launch_cycle(trigger_source: str = "manual") -> dict[str, A
 
         actions_taken = 0
         creatives_created = 0
+        videos_dispatched = 0
         campaigns_launched = 0
         campaigns_drafted = 0
+
+        render_sync = sync_pending_video_renders(conn, base_url=base_url)
 
         active_meta_count = _scalar_count(
             conn.execute("SELECT COUNT(*) FROM meta_campaigns WHERE status IN ('ACTIVE', 'PAUSED')").fetchone()
         )
+
+        option_a_enabled = bool(os.environ.get("FAL_KEY", "").strip() or os.environ.get("SHOTSTACK_API_KEY", "").strip())
 
         for row in listings[: max(max_active, 3)]:
             slug = row["slug"]
@@ -490,6 +500,33 @@ def run_creative_and_launch_cycle(trigger_source: str = "manual") -> dict[str, A
                     "executed",
                     {"product_name": row["product_name"], "creatives_count": len(existing_creatives)},
                 )
+
+            # 1b. Auto-dispatch Option A (fal.ai + Shotstack) 9:16 MP4 video render for primary motion video if not yet rendered
+            if option_a_enabled and int(cfg["auto_generate_creatives"]) == 1 and existing_creatives:
+                pending_video = next(
+                    (
+                        c
+                        for c in existing_creatives
+                        if c.get("creative_type") == "motion_video"
+                        and c.get("status") == "ready"
+                        and not str(c.get("media_url") or "").endswith(".mp4")
+                        and c.get("render_provider") in ("script_ready", "", None)
+                    ),
+                    None,
+                )
+                if pending_video:
+                    vr = trigger_video_render_for_creative(conn, int(pending_video["id"]), base_url=base_url)
+                    if vr.get("ok"):
+                        videos_dispatched += 1
+                        actions_taken += 1
+                        _log_action(
+                            conn,
+                            run_id,
+                            "render_video_ad",
+                            f"{slug}#{pending_video['id']}",
+                            "executed",
+                            vr,
+                        )
 
             # 2. Launch Meta Ads campaign if none exists yet and within max_active_products
             existing_camp = conn.execute(
@@ -609,6 +646,8 @@ def run_creative_and_launch_cycle(trigger_source: str = "manual") -> dict[str, A
 
         summary = {
             "creatives_created": creatives_created,
+            "videos_dispatched": videos_dispatched,
+            "video_renders_synced": render_sync,
             "campaigns_launched_live": campaigns_launched,
             "campaigns_queued_draft": campaigns_drafted,
         }
@@ -627,6 +666,7 @@ def run_meta_optimizer_cycle(trigger_source: str = "manual") -> dict[str, Any]:
             _finish_run(conn, run_id, "skipped", 0, summary)
             return {"run_id": run_id, "status": "skipped", "summary": summary}
 
+        sync_pending_video_renders(conn, base_url=cfg["store_base_url"])
         res = sync_and_optimize_meta_ads(cfg)
         actions = res.get("actions") or []
         now = utc_now()

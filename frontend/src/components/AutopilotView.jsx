@@ -126,6 +126,36 @@ export default function AutopilotView({ onNotify, onDataChanged }) {
     }
   }
 
+  async function handleRenderVideo(creativeId) {
+    setBusyAction(`vid-${creativeId}`);
+    try {
+      const res = await api.renderVideoCreative(creativeId, 'auto');
+      if (!res.ok) {
+        onNotify?.(res.error || 'Add FAL_KEY and/or SHOTSTACK_API_KEY in Vercel to render 9:16 MP4 videos.');
+      } else {
+        onNotify?.(`Queued 9:16 MP4 video render via ${res.provider} (stage: ${res.stage}).`);
+      }
+      await loadStatus();
+    } catch (err) {
+      onNotify?.(`Video render failed: ${err.message}`);
+    } finally {
+      setBusyAction('');
+    }
+  }
+
+  async function handleSyncVideoRenders() {
+    setBusyAction('sync-renders');
+    try {
+      const res = await api.syncVideoRenders();
+      onNotify?.(`Checked ${res.checked} render(s): ${res.advanced} advanced, ${res.completed} completed.`);
+      await loadStatus();
+    } catch (err) {
+      onNotify?.(`Sync failed: ${err.message}`);
+    } finally {
+      setBusyAction('');
+    }
+  }
+
   async function handleSearchCj(e) {
     e.preventDefault();
     if (!cjKeyword.trim()) return;
@@ -238,15 +268,14 @@ export default function AutopilotView({ onNotify, onDataChanged }) {
             missing: readiness.cj_dropshipping.missing || [],
           },
           {
-            title: 'Creative & Video Studio',
-            ok: readiness.creative_factory.builtin_png_renderer,
+            title: 'Video Ads (fal.ai + Shotstack)',
+            ok: Boolean(readiness.creative_factory.option_a_ready),
             detail: [
+              readiness.creative_factory.fal_ai_video ? 'fal.ai B-Roll ✓' : 'fal.ai (add FAL_KEY)',
+              readiness.creative_factory.shotstack_assembly ? 'Shotstack Voice+Captions ✓' : 'Shotstack (10 free credits)',
               'PNG Ads ✓',
-              readiness.creative_factory.openai_copy_and_images ? 'OpenAI ✓' : 'OpenAI (optional)',
-              readiness.creative_factory.creatomate_programmatic_video ? 'Creatomate MP4 ✓' : 'Creatomate (optional)',
-              readiness.creative_factory.heygen_ugc_avatar_video ? 'HeyGen UGC ✓' : 'HeyGen (optional)',
             ].join(' · '),
-            missing: [],
+            missing: readiness.creative_factory.option_a_missing || [],
           },
           {
             title: 'Vercel Schedules',
@@ -411,19 +440,29 @@ export default function AutopilotView({ onNotify, onDataChanged }) {
         <div className="card">
           <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', marginBottom: 14, flexWrap: 'wrap', gap: 10 }}>
             <div>
-              <h3 style={{ margin: 0 }}>Generated 4SB Ad Creatives &amp; Video Storyboards</h3>
+              <h3 style={{ margin: 0 }}>Generated 4SB Ad Creatives &amp; Pay-As-You-Go Video Ads (fal.ai + Shotstack)</h3>
               <p style={{ margin: '4px 0 0', fontSize: 13, color: 'var(--muted)' }}>
-                Auto-rendered 1080×1080 PNG static ads ready for Meta API upload + 9:16 video scripts (connect <code>CREATOMATE_API_KEY</code> or <code>HEYGEN_API_KEY</code> for automated MP4 rendering).
+                Auto-rendered 1080×1080 PNG static ads + automated 9:16 MP4 video ads via <code>FAL_KEY</code> (AI product B-roll) &amp; <code>SHOTSTACK_API_KEY</code> (AI voiceover + synced word-highlight captions).
               </p>
             </div>
-            <button
-              type="button"
-              className="btn btn-primary btn-sm"
-              disabled={Boolean(busyAction)}
-              onClick={() => handleRunCycle('launch')}
-            >
-              <Sparkles size={14} /> Generate Creatives &amp; Push to Meta
-            </button>
+            <div style={{ display: 'flex', gap: 8, flexWrap: 'wrap' }}>
+              <button
+                type="button"
+                className="btn btn-secondary btn-sm"
+                disabled={Boolean(busyAction)}
+                onClick={handleSyncVideoRenders}
+              >
+                <RefreshCw size={14} /> {busyAction === 'sync-renders' ? 'Syncing...' : 'Sync Video Renders'}
+              </button>
+              <button
+                type="button"
+                className="btn btn-primary btn-sm"
+                disabled={Boolean(busyAction)}
+                onClick={() => handleRunCycle('launch')}
+              >
+                <Sparkles size={14} /> Generate Creatives &amp; Push to Meta
+              </button>
+            </div>
           </div>
 
           {creatives.length === 0 ? (
@@ -432,9 +471,13 @@ export default function AutopilotView({ onNotify, onDataChanged }) {
             </p>
           ) : (
             <div style={{ display: 'grid', gridTemplateColumns: 'repeat(auto-fill, minmax(300px, 1fr))', gap: 16 }}>
-              {creatives.map((c) => (
+              {creatives.map((c) => {
+                const isVideoType = c.creative_type === 'motion_video' || c.creative_type === 'ugc_video';
+                const hasMp4 = Boolean(c.media_url && String(c.media_url).toLowerCase().includes('.mp4'));
+                const renderStage = c.video_script?.render_meta?.stage || '';
+                return (
                 <div key={c.id} style={{ border: '1px solid var(--border)', borderRadius: 12, overflow: 'hidden', background: '#fff', display: 'flex', flexDirection: 'column' }}>
-                  {(c.creative_type === 'static_image' || c.creative_type === 'carousel') ? (
+                  {!isVideoType ? (
                     <a href={c.preview_png_url} target="_blank" rel="noreferrer">
                       <img
                         src={c.preview_png_url}
@@ -442,21 +485,50 @@ export default function AutopilotView({ onNotify, onDataChanged }) {
                         style={{ width: '100%', height: 220, objectFit: 'cover', display: 'block', borderBottom: '1px solid var(--border)' }}
                       />
                     </a>
-                  ) : (
-                    <div style={{ padding: 14, background: '#111815', color: '#fff', minHeight: 140 }}>
-                      <div style={{ fontSize: 11, textTransform: 'uppercase', letterSpacing: '0.06em', color: '#7de0be', fontWeight: 700 }}>
-                        {c.creative_type} · {c.render_provider}
+                  ) : hasMp4 ? (
+                    <div style={{ background: '#0b0f0d', borderBottom: '1px solid var(--border)' }}>
+                      <video
+                        src={c.media_url}
+                        controls
+                        playsInline
+                        style={{ width: '100%', maxHeight: 300, display: 'block', background: '#000' }}
+                      />
+                      <div style={{ padding: '6px 12px', fontSize: 11.5, color: '#7de0be', display: 'flex', justifyContent: 'space-between' }}>
+                        <span>✓ 9:16 MP4 Ready ({c.render_provider})</span>
+                        <a href={c.media_url} target="_blank" rel="noreferrer" style={{ color: '#fff', textDecoration: 'underline' }}>Open MP4</a>
                       </div>
-                      <div style={{ fontWeight: 700, fontSize: 15, marginTop: 6 }}>{c.hook}</div>
-                      {(c.video_script?.scenes || []).length > 0 && (
-                        <div style={{ marginTop: 10, fontSize: 11.5, opacity: 0.9 }}>
-                          {c.video_script.scenes.map((s, idx) => (
-                            <div key={idx} style={{ marginBottom: 4 }}>
-                              <strong>{s.time}:</strong> {s.on_screen_text}
-                            </div>
-                          ))}
+                    </div>
+                  ) : (
+                    <div style={{ padding: 14, background: '#111815', color: '#fff', minHeight: 160, display: 'flex', flexDirection: 'column', justifyContent: 'space-between', gap: 10 }}>
+                      <div>
+                        <div style={{ fontSize: 11, textTransform: 'uppercase', letterSpacing: '0.06em', color: '#7de0be', fontWeight: 700 }}>
+                          {c.creative_type} · {c.render_provider}{renderStage ? ` · ${renderStage}` : ''}
                         </div>
-                      )}
+                        <div style={{ fontWeight: 700, fontSize: 15, marginTop: 6 }}>{c.hook}</div>
+                        {(c.video_script?.scenes || []).length > 0 && (
+                          <div style={{ marginTop: 10, fontSize: 11.5, opacity: 0.9 }}>
+                            {c.video_script.scenes.map((s, idx) => (
+                              <div key={idx} style={{ marginBottom: 4 }}>
+                                <strong>{s.time}:</strong> {s.on_screen_text}
+                              </div>
+                            ))}
+                          </div>
+                        )}
+                      </div>
+                      <button
+                        type="button"
+                        className="btn btn-primary btn-sm"
+                        style={{ alignSelf: 'flex-start' }}
+                        disabled={Boolean(busyAction) || c.status === 'rendering'}
+                        onClick={() => handleRenderVideo(c.id)}
+                      >
+                        <Film size={13} />{' '}
+                        {c.status === 'rendering'
+                          ? `Rendering (${renderStage || c.render_provider})...`
+                          : busyAction === `vid-${c.id}`
+                            ? 'Dispatching...'
+                            : 'Render 9:16 Video (fal.ai + Shotstack)'}
+                      </button>
                     </div>
                   )}
                   <div style={{ padding: 12, fontSize: 12.5, flex: 1 }}>
@@ -469,7 +541,8 @@ export default function AutopilotView({ onNotify, onDataChanged }) {
                     <div style={{ whiteSpace: 'pre-line', color: '#374151', fontSize: 12 }}>{c.primary_text}</div>
                   </div>
                 </div>
-              ))}
+                );
+              })}
             </div>
           )}
         </div>

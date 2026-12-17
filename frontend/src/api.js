@@ -262,5 +262,15 @@ export const api = {
     request(`/creatives/generate/${encodeURIComponent(slug)}`, {
       method: 'POST',
     }),
+  renderVideoCreative: (creativeId, preferMode = 'auto') =>
+    request(`/creatives/${creativeId}/render-video`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ prefer_mode: preferMode }),
+    }),
+  syncVideoRenders: () =>
+    request('/creatives/sync-renders', {
+      method: 'POST',
+    }),
 };
 

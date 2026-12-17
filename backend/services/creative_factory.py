@@ -11,11 +11,28 @@ import urllib.request
 from typing import Any
 
 from services.meta_4sb_engine import rewrite_copy_with_emojis
+from services.video_pipeline import (
+    build_shotstack_edit_payload,
+    make_webhook_token,
+    poll_fal_video_job,
+    poll_shotstack_render,
+    submit_fal_video_job,
+    submit_shotstack_render,
+    video_pipeline_status,
+)
 
 
-def creative_providers_status() -> dict[str, bool]:
+def creative_providers_status() -> dict[str, Any]:
+    vp = video_pipeline_status()
     return {
         "builtin_png_renderer": True,
+        "fal_ai_video": vp["fal_ai_video"],
+        "shotstack_assembly": vp["shotstack_assembly"],
+        "option_a_ready": vp["option_a_ready"],
+        "full_chain_ready": vp["full_chain_ready"],
+        "option_a_missing": vp["missing"],
+        "fal_model": vp["fal_model"],
+        "shotstack_env": vp["shotstack_env"],
         "openai_copy_and_images": bool(os.environ.get("OPENAI_API_KEY", "").strip()),
         "creatomate_programmatic_video": bool(os.environ.get("CREATOMATE_API_KEY", "").strip()),
         "heygen_ugc_avatar_video": bool(os.environ.get("HEYGEN_API_KEY", "").strip()),
@@ -523,3 +540,263 @@ def render_static_ad_png(
     buf = io.BytesIO()
     img.save(buf, format="PNG", optimize=True)
     return buf.getvalue()
+
+
+def _extract_narration_script(creative: dict[str, Any], script_obj: dict[str, Any]) -> str:
+    scenes = script_obj.get("scenes") or []
+    parts = [str(s.get("voiceover") or "").strip() for s in scenes if isinstance(s, dict) and s.get("voiceover")]
+    if parts:
+        return " ".join(parts)
+    return str(creative.get("primary_text") or creative.get("hook") or creative.get("product_name") or "").strip()
+
+
+def trigger_video_render_for_creative(
+    conn: Any,
+    creative_id: int,
+    base_url: str = "https://4sb-brandos.vercel.app",
+    prefer_mode: str = "auto",
+) -> dict[str, Any]:
+    """Dispatch Option A pay-as-you-go 9:16 MP4 render (fal.ai B-roll -> Shotstack AI Voiceover + Captions)."""
+    row = conn.execute("SELECT * FROM ad_creatives WHERE id = ?", (creative_id,)).fetchone()
+    if not row:
+        return {"ok": False, "status": "not_found", "error": "Creative not found"}
+
+    c = dict(row)
+    slug = c["listing_slug"]
+    listing_row = conn.execute("SELECT * FROM storefront_listings WHERE slug = ?", (slug,)).fetchone()
+    listing = dict(listing_row) if listing_row else {}
+    kit = json.loads(listing.get("kit_json") or "{}") if listing else {}
+
+    sm_row = conn.execute(
+        "SELECT product_image_url FROM sourcing_matches WHERE listing_slug = ? OR product_name = ? ORDER BY selected DESC, id DESC LIMIT 1",
+        (slug, c["product_name"]),
+    ).fetchone()
+    supplier_img = dict(sm_row).get("product_image_url", "") if sm_row else kit.get("product_image_url", "")
+
+    base = base_url.rstrip("/")
+    fallback_png = supplier_img if str(supplier_img).startswith("https://") else f"{base}/api/creatives/{creative_id}/image.png"
+    script_obj = json.loads(c.get("video_script_json") or "{}")
+    narration = _extract_narration_script(c, script_obj)
+    sym = listing.get("currency_symbol") or "€"
+    price_val = float(listing.get("selling_price") or 99.0)
+    price_label = f"{sym}{price_val:.0f}"
+    token = make_webhook_token(creative_id)
+
+    has_fal = bool(os.environ.get("FAL_KEY", "").strip())
+    has_shotstack = bool(os.environ.get("SHOTSTACK_API_KEY", "").strip())
+
+    if not has_fal and not has_shotstack:
+        return {
+            "ok": False,
+            "status": "needs_credentials",
+            "missing": ["FAL_KEY", "SHOTSTACK_API_KEY"],
+            "error": "Add FAL_KEY and/or SHOTSTACK_API_KEY in Vercel Environment Variables to render 9:16 MP4 video ads.",
+        }
+
+    # Mode 1: fal.ai first (generates AI motion B-roll from supplier photo or text, then chains to Shotstack if SHOTSTACK_API_KEY is set)
+    if has_fal and prefer_mode in ("auto", "fal_only", "fal_shotstack"):
+        fal_webhook = f"{base}/api/webhooks/fal?creative_id={creative_id}&token={token}"
+        fal_res = submit_fal_video_job(
+            product_name=c["product_name"],
+            keyword=listing.get("keyword") or c["product_name"],
+            hook=c.get("hook") or c["product_name"],
+            image_url=supplier_img if str(supplier_img).startswith("https://") else "",
+            webhook_url=fal_webhook,
+            duration_seconds=5,
+        )
+        if not fal_res.get("ok"):
+            return fal_res
+
+        provider_tag = "fal_ai_shotstack" if (has_shotstack and prefer_mode != "fal_only") else "fal_ai"
+        script_obj["render_meta"] = {
+            "stage": "fal_broll",
+            "fal_model": fal_res["model"],
+            "fal_request_id": fal_res["request_id"],
+            "fal_status_url": fal_res["status_url"],
+            "fal_response_url": fal_res["response_url"],
+            "chain_shotstack": provider_tag == "fal_ai_shotstack",
+        }
+        conn.execute(
+            """
+            UPDATE ad_creatives
+            SET render_provider = ?, render_job_id = ?, video_script_json = ?, status = 'rendering'
+            WHERE id = ?
+            """,
+            (provider_tag, fal_res["request_id"], json.dumps(script_obj), creative_id),
+        )
+        return {
+            "ok": True,
+            "creative_id": creative_id,
+            "provider": provider_tag,
+            "stage": "fal_broll",
+            "job_id": fal_res["request_id"],
+            "status": "rendering",
+        }
+
+    # Mode 2: Shotstack direct (Ken Burns animated product image + ElevenLabs voiceover + word-by-word yellow captions)
+    shotstack_callback = f"{base}/api/webhooks/shotstack?creative_id={creative_id}&token={token}"
+    edit = build_shotstack_edit_payload(
+        product_name=c["product_name"],
+        hook=c.get("hook") or c["product_name"],
+        script_text=narration,
+        price_label=price_label,
+        target_geo=c.get("target_geo") or "DE",
+        accent_hex=listing.get("accent_color") or "#115e49",
+        broll_video_url="",
+        fallback_image_url=fallback_png,
+        callback_url=shotstack_callback,
+    )
+    ss_res = submit_shotstack_render(edit)
+    if not ss_res.get("ok"):
+        return ss_res
+
+    script_obj["render_meta"] = {
+        "stage": "shotstack_assembly",
+        "shotstack_render_id": ss_res["render_id"],
+        "shotstack_env": ss_res["env"],
+    }
+    conn.execute(
+        """
+        UPDATE ad_creatives
+        SET render_provider = 'shotstack', render_job_id = ?, video_script_json = ?, status = 'rendering'
+        WHERE id = ?
+        """,
+        (ss_res["render_id"], json.dumps(script_obj), creative_id),
+    )
+    return {
+        "ok": True,
+        "creative_id": creative_id,
+        "provider": "shotstack",
+        "stage": "shotstack_assembly",
+        "job_id": ss_res["render_id"],
+        "status": "rendering",
+    }
+
+
+def handle_fal_video_completed(
+    conn: Any,
+    creative_id: int,
+    fal_video_url: str,
+    base_url: str = "https://4sb-brandos.vercel.app",
+) -> dict[str, Any]:
+    """Advance a creative when fal.ai finishes: either chain into Shotstack (voiceover + captions) or mark MP4 ready."""
+    row = conn.execute("SELECT * FROM ad_creatives WHERE id = ?", (creative_id,)).fetchone()
+    if not row:
+        return {"ok": False, "error": "Creative not found"}
+    c = dict(row)
+    script_obj = json.loads(c.get("video_script_json") or "{}")
+    meta = script_obj.get("render_meta") or {}
+
+    if not fal_video_url:
+        meta["stage"] = "fal_failed"
+        script_obj["render_meta"] = meta
+        conn.execute(
+            "UPDATE ad_creatives SET video_script_json = ?, status = 'ready' WHERE id = ?",
+            (json.dumps(script_obj), creative_id),
+        )
+        return {"ok": False, "error": "No video URL returned from fal.ai"}
+
+    meta["fal_broll_url"] = fal_video_url
+    chain_shotstack = bool(meta.get("chain_shotstack")) and bool(os.environ.get("SHOTSTACK_API_KEY", "").strip())
+
+    if chain_shotstack:
+        listing_row = conn.execute("SELECT * FROM storefront_listings WHERE slug = ?", (c["listing_slug"],)).fetchone()
+        listing = dict(listing_row) if listing_row else {}
+        sym = listing.get("currency_symbol") or "€"
+        price_val = float(listing.get("selling_price") or 99.0)
+        narration = _extract_narration_script(c, script_obj)
+        token = make_webhook_token(creative_id)
+        shotstack_callback = f"{base_url.rstrip('/')}/api/webhooks/shotstack?creative_id={creative_id}&token={token}"
+
+        edit = build_shotstack_edit_payload(
+            product_name=c["product_name"],
+            hook=c.get("hook") or c["product_name"],
+            script_text=narration,
+            price_label=f"{sym}{price_val:.0f}",
+            target_geo=c.get("target_geo") or "DE",
+            accent_hex=listing.get("accent_color") or "#115e49",
+            broll_video_url=fal_video_url,
+            callback_url=shotstack_callback,
+        )
+        ss_res = submit_shotstack_render(edit)
+        if ss_res.get("ok"):
+            meta["stage"] = "shotstack_assembly"
+            meta["shotstack_render_id"] = ss_res["render_id"]
+            script_obj["render_meta"] = meta
+            conn.execute(
+                """
+                UPDATE ad_creatives
+                SET render_provider = 'shotstack', render_job_id = ?, video_script_json = ?, status = 'rendering'
+                WHERE id = ?
+                """,
+                (ss_res["render_id"], json.dumps(script_obj), creative_id),
+            )
+            return {"ok": True, "stage": "chained_to_shotstack", "render_id": ss_res["render_id"]}
+
+    # Standalone fal.ai MP4 (or Shotstack fallback): mark finished and ready for Meta Ads upload
+    meta["stage"] = "completed"
+    script_obj["render_meta"] = meta
+    conn.execute(
+        """
+        UPDATE ad_creatives
+        SET media_url = ?, video_script_json = ?, status = 'ready'
+        WHERE id = ?
+        """,
+        (fal_video_url, json.dumps(script_obj), creative_id),
+    )
+    return {"ok": True, "stage": "completed", "media_url": fal_video_url}
+
+
+def sync_pending_video_renders(conn: Any, base_url: str = "https://4sb-brandos.vercel.app") -> dict[str, Any]:
+    """Poll any creatives currently in 'rendering' state across fal.ai and Shotstack and advance them."""
+    rows = conn.execute("SELECT * FROM ad_creatives WHERE status = 'rendering' ORDER BY id DESC LIMIT 20").fetchall()
+    checked = 0
+    advanced = 0
+    completed = 0
+    failed = 0
+
+    for row in rows:
+        checked += 1
+        c = dict(row)
+        cid = int(c["id"])
+        provider = str(c.get("render_provider") or "")
+        job_id = str(c.get("render_job_id") or "")
+        script_obj = json.loads(c.get("video_script_json") or "{}")
+        meta = script_obj.get("render_meta") or {}
+
+        if provider in ("fal_ai", "fal_ai_shotstack"):
+            status_url = meta.get("fal_status_url") or ""
+            response_url = meta.get("fal_response_url") or ""
+            poll = poll_fal_video_job(status_url, response_url)
+            if poll["state"] == "done":
+                adv = handle_fal_video_completed(conn, cid, poll["video_url"], base_url=base_url)
+                advanced += 1
+                if adv.get("stage") == "completed":
+                    completed += 1
+            elif poll["state"] == "failed":
+                meta["stage"] = "failed"
+                meta["error"] = poll.get("error") or "fal_failed"
+                script_obj["render_meta"] = meta
+                conn.execute("UPDATE ad_creatives SET video_script_json = ?, status = 'ready' WHERE id = ?", (json.dumps(script_obj), cid))
+                failed += 1
+        elif provider == "shotstack" and job_id:
+            poll = poll_shotstack_render(job_id)
+            if poll["state"] == "done" and poll.get("video_url"):
+                meta["stage"] = "completed"
+                meta["credits"] = poll.get("credits")
+                script_obj["render_meta"] = meta
+                conn.execute(
+                    "UPDATE ad_creatives SET media_url = ?, video_script_json = ?, status = 'ready' WHERE id = ?",
+                    (poll["video_url"], json.dumps(script_obj), cid),
+                )
+                completed += 1
+                advanced += 1
+            elif poll["state"] == "failed":
+                meta["stage"] = "failed"
+                meta["error"] = poll.get("error") or "shotstack_failed"
+                script_obj["render_meta"] = meta
+                conn.execute("UPDATE ad_creatives SET video_script_json = ?, status = 'ready' WHERE id = ?", (json.dumps(script_obj), cid))
+                failed += 1
+
+    return {"checked": checked, "advanced": advanced, "completed": completed, "failed": failed}
+
