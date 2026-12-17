@@ -2169,15 +2169,32 @@ if FRONTEND_DIST.exists():
     if assets_dir.exists():
         app.mount("/assets", StaticFiles(directory=str(assets_dir)), name="assets")
 
+    import hashlib as _hashlib
+
+    def _serve_spa_index() -> HTMLResponse:
+        index_html = FRONTEND_DIST / "index.html"
+        if not index_html.exists():
+            raise HTTPException(status_code=404, detail="Frontend not built yet")
+        content = index_html.read_text(encoding="utf-8")
+        content_etag = f'"{_hashlib.sha256(content.encode("utf-8")).hexdigest()[:24]}"'
+        return HTMLResponse(
+            content=content,
+            headers={
+                "Cache-Control": "no-cache, no-store, must-revalidate",
+                "Pragma": "no-cache",
+                "Expires": "0",
+                "ETag": content_etag,
+            },
+        )
+
     @app.get("/{full_path:path}")
     def serve_spa(full_path: str):
         if full_path.startswith("api/"):
             raise HTTPException(status_code=404, detail="API endpoint not found")
-        target = FRONTEND_DIST / full_path
-        if full_path and target.exists() and target.is_file():
-            return FileResponse(str(target))
-        index_html = FRONTEND_DIST / "index.html"
-        if index_html.exists():
-            return FileResponse(str(index_html))
-        raise HTTPException(status_code=404, detail="Frontend not built yet")
+        if full_path and full_path != "index.html":
+            target = FRONTEND_DIST / full_path
+            if target.exists() and target.is_file():
+                return FileResponse(str(target))
+        return _serve_spa_index()
+
 
