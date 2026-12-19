@@ -49,6 +49,12 @@ from services.creative_factory import (
     sync_pending_video_renders,
     trigger_video_render_for_creative,
 )
+from services.brand_assets import (
+    build_cover_svg,
+    build_logo_svg,
+    render_cover_png,
+    render_logo_png,
+)
 from services.video_pipeline import verify_webhook_token
 from services.intelligence_engine import (
     calibrate_scoring_weights,
@@ -2079,6 +2085,54 @@ def api_slug_preview_png(slug: str) -> Response:
         supplier_image_url=kit.get("product_image_url") or "",
     )
     return Response(content=png, media_type="image/png", headers={"Cache-Control": "public, max-age=3600"})
+
+
+@app.get("/api/brand/logo.png")
+def api_brand_logo_png() -> Response:
+    return Response(
+        content=render_logo_png(1024),
+        media_type="image/png",
+        headers={
+            "Cache-Control": "public, max-age=86400",
+            "Content-Disposition": 'inline; filename="nordhaus-wellness-logo-1024.png"',
+        },
+    )
+
+
+@app.get("/api/brand/logo.svg")
+def api_brand_logo_svg() -> Response:
+    return Response(
+        content=build_logo_svg(),
+        media_type="image/svg+xml",
+        headers={
+            "Cache-Control": "public, max-age=86400",
+            "Content-Disposition": 'inline; filename="nordhaus-wellness-logo.svg"',
+        },
+    )
+
+
+@app.get("/api/brand/cover.png")
+def api_brand_cover_png() -> Response:
+    return Response(
+        content=render_cover_png(1640, 624),
+        media_type="image/png",
+        headers={
+            "Cache-Control": "public, max-age=86400",
+            "Content-Disposition": 'inline; filename="nordhaus-wellness-cover-1640x624.png"',
+        },
+    )
+
+
+@app.get("/api/brand/cover.svg")
+def api_brand_cover_svg() -> Response:
+    return Response(
+        content=build_cover_svg(),
+        media_type="image/svg+xml",
+        headers={
+            "Cache-Control": "public, max-age=86400",
+            "Content-Disposition": 'inline; filename="nordhaus-wellness-cover.svg"',
+        },
+    )
 
 
 @app.post("/api/checkout/create-session")

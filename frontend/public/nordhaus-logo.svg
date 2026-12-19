@@ -1,0 +1,25 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1024 1024" width="1024" height="1024" role="img" aria-label="NordHaus Wellness Logo">
+  <rect width="1024" height="1024" fill="#115e49" />
+  <!-- Subtle inner architectural ring (safe inside circular avatar crop) -->
+  <circle cx="512" cy="512" r="392" fill="none" stroke="#f8f6f2" stroke-opacity="0.18" stroke-width="4" />
+  <!-- Minimalist Nordic roofline peak -->
+  <polyline
+    points="296,430 512,262 728,430"
+    fill="none"
+    stroke="#f8f6f2"
+    stroke-width="30"
+    stroke-linecap="square"
+    stroke-linejoin="miter"
+  />
+  <!-- Clean architectural N monogram -->
+  <path
+    d="M356 710 V458 L668 710 V458"
+    fill="none"
+    stroke="#f8f6f2"
+    stroke-width="34"
+    stroke-linecap="square"
+    stroke-linejoin="miter"
+  />
+  <!-- Subtle grounding baseline -->
+  <line x1="336" y1="766" x2="688" y2="766" stroke="#f8f6f2" stroke-opacity="0.55" stroke-width="8" />
+</svg>
