@@ -192,141 +192,216 @@ def build_shotstack_edit_payload(
     broll_video_url: str = "",
     fallback_image_url: str = "",
     callback_url: str = "",
+    product_images: list[str] | None = None,
+    benefit_lines: list[str] | None = None,
+    use_voiceover: bool = False,
 ) -> dict[str, Any]:
-    """Build a 9:16 (1080x1920) Shotstack Edit v1 JSON timeline with AI voiceover, synced word-highlight captions, and B-roll."""
-    voice = os.environ.get("SHOTSTACK_VOICE", "").strip() or VOICE_BY_GEO.get(target_geo.upper(), "George")
-    speech_model = os.environ.get("SHOTSTACK_TTS_MODEL", "elevenlabs-multilingual-v2").strip() or "elevenlabs-multilingual-v2"
+    """Build a crisp 1080x1920 9:16 Shotstack Edit v1 Reel using REAL multi-angle product photos/videos.
 
-    # Track 1: Word-by-word yellow highlighted captions synced automatically to the AI voiceover
-    captions_track = {
-        "clips": [
-            {
-                "asset": {
-                    "type": "rich-caption",
-                    "src": "alias://voiceover",
-                    "font": {
-                        "family": "Montserrat",
-                        "size": 44,
-                        "weight": 700,
-                        "color": "#ffffff",
-                    },
-                    "stroke": {
-                        "width": 4,
-                        "color": "#000000",
-                    },
-                    "active": {
-                        "font": {
-                            "color": "#fcba03",
-                        }
-                    },
-                    "animation": {
-                        "style": "highlight",
-                    },
-                },
-                "start": 0,
-                "length": "end",
-                "width": 960,
-                "height": 240,
-                "position": "bottom",
-                "offset": {"y": 0.14},
-                "fit": "none",
-            }
+    By default (`use_voiceover=False`), builds a fast 12-second (4 x 3s) mute-friendly Meta Reels ad
+    with zero robotic TTS, clean safe-zone typography, and zero cropped text cards.
+    """
+    import html as _html
+
+    accent = accent_hex if accent_hex.startswith("#") and len(accent_hex) == 7 else "#115e49"
+    images = [u.strip() for u in (product_images or []) if isinstance(u, str) and u.strip().startswith("https://")]
+    if not images and fallback_image_url and fallback_image_url.startswith("https://"):
+        images = [fallback_image_url]
+
+    def _esc(val: str) -> str:
+        return _html.escape(str(val or "").strip())
+
+    def _clean_hook(val: str) -> str:
+        s = str(val or product_name).replace("Desk Workers 35-55 ", "").strip()
+        return _esc(s[:68])
+
+    benefits = [b.strip() for b in (benefit_lines or []) if str(b).strip()]
+    while len(benefits) < 2:
+        defaults = [
+            "Built for daily comfort — holds its shape",
+            f"Tracked {target_geo.upper()} Delivery · VAT Included",
         ]
-    }
+        benefits.append(defaults[len(benefits)])
 
-    # Track 2: Top scroll-stopper hook banner (first 3.5s) + closing CTA offer card
-    safe_hook = hook.replace('"', "'")[:72]
-    safe_cta = f"{product_name[:38]} · {price_label} · 60-Day Trial"
-    overlay_track = {
-        "clips": [
-            {
-                "asset": {
-                    "type": "html",
-                    "html": (
-                        f"<div style='width:960px;padding:22px 28px;background:rgba(17,24,21,0.88);"
-                        f"border:3px solid {accent_hex};border-radius:20px;color:#ffffff;"
-                        f"font-family:Montserrat,Arial,sans-serif;font-size:38px;font-weight:700;"
-                        f"text-align:center;line-height:1.25;'>{safe_hook}</div>"
-                    ),
-                    "width": 980,
-                    "height": 220,
-                },
-                "start": 0,
-                "length": 3.5,
-                "position": "top",
-                "offset": {"y": -0.08},
-                "transition": {"in": "fade", "out": "fade"},
-            },
-            {
-                "asset": {
-                    "type": "html",
-                    "html": (
-                        f"<div style='width:960px;padding:24px 28px;background:{accent_hex};"
-                        f"border-radius:22px;color:#ffffff;font-family:Montserrat,Arial,sans-serif;"
-                        f"font-size:34px;font-weight:700;text-align:center;'>"
-                        f"{safe_cta}<div style='font-size:24px;margin-top:8px;opacity:0.92;'>TAP SHOP NOW →</div></div>"
-                    ),
-                    "width": 980,
-                    "height": 180,
-                },
-                "start": 8.0,
-                "length": 4.5,
-                "position": "top",
-                "offset": {"y": -0.08},
-                "transition": {"in": "slideUp", "out": "fade"},
-            },
-        ]
-    }
+    scene_len = 3.0
+    total_len = 12.0
 
-    # Track 3: Built-in Shotstack AI Voiceover (ElevenLabs Multilingual v2 — zero extra account needed)
-    voiceover_track = {
-        "clips": [
-            {
-                "alias": "voiceover",
-                "asset": {
-                    "type": "audio",
-                    "prompt": script_text[:550],
-                    "model": speech_model,
-                    "options": {"voice": voice},
-                },
-                "start": 0,
-                "length": "auto",
-            }
-        ]
-    }
+    # Clean HTML overlay cards (top + bottom safe zones for Instagram/Meta Reels UI)
+    def _top_pill(text: str, bg: str = "#161b19") -> dict[str, Any]:
+        return {
+            "type": "html",
+            "html": (
+                f"<div style='width:980px;text-align:center;font-family:Montserrat,Arial,sans-serif;'>"
+                f"<div style='display:inline-block;padding:12px 26px;background:{bg};color:#f8f6f2;"
+                f"border-radius:999px;font-size:24px;font-weight:700;letter-spacing:1.6px;'>"
+                f"{_esc(text)}</div></div>"
+            ),
+            "width": 1000,
+            "height": 90,
+        }
 
-    # Track 4: Base Visual — fal.ai AI Motion B-Roll MP4 (looped/matched to voiceover) OR Ken Burns product image
+    def _caption_card(line: str, sub: str = "", bg: str = "rgba(22,27,25,0.92)", border: str = accent) -> dict[str, Any]:
+        sub_html = (
+            f"<div style='font-size:26px;font-weight:500;margin-top:10px;color:#e6e0d4;'>{_esc(sub)}</div>"
+            if sub
+            else ""
+        )
+        return {
+            "type": "html",
+            "html": (
+                f"<div style='width:940px;padding:26px 32px;background:{bg};"
+                f"border:3px solid {border};border-radius:26px;color:#ffffff;"
+                f"font-family:Montserrat,Arial,sans-serif;text-align:center;line-height:1.22;'>"
+                f"<div style='font-size:40px;font-weight:700;'>{line}</div>{sub_html}</div>"
+            ),
+            "width": 980,
+            "height": 230,
+        }
+
+    overlay_clips: list[dict[str, Any]] = [
+        # Brand eyebrow pill persistent across the top safe zone
+        {
+            "asset": _top_pill(f"NORDHAUS  ·  {target_geo.upper()} EDITION  ·  60-DAY TRIAL", bg=accent),
+            "start": 0,
+            "length": total_len,
+            "position": "top",
+            "offset": {"y": -0.09},
+        },
+        # Scene 1 Hook (0-3s)
+        {
+            "asset": _caption_card(_clean_hook(hook)),
+            "start": 0,
+            "length": scene_len,
+            "position": "bottom",
+            "offset": {"y": 0.13},
+            "transition": {"in": "fade", "out": "fade"},
+        },
+        # Scene 2 Benefit #1 (3-6s)
+        {
+            "asset": _caption_card(_esc(benefits[0][:64]), sub=product_name[:44]),
+            "start": scene_len,
+            "length": scene_len,
+            "position": "bottom",
+            "offset": {"y": 0.13},
+            "transition": {"in": "slideUp", "out": "fade"},
+        },
+        # Scene 3 Benefit #2 / Social Trust (6-9s)
+        {
+            "asset": _caption_card(_esc(benefits[1][:64]), sub="★ 4.8 Rated · No Cheap Flat Foam"),
+            "start": scene_len * 2,
+            "length": scene_len,
+            "position": "bottom",
+            "offset": {"y": 0.13},
+            "transition": {"in": "slideUp", "out": "fade"},
+        },
+        # Scene 4 Strong CTA Offer Card (9-12s)
+        {
+            "asset": _caption_card(
+                f"{_esc(price_label)}  ·  SHOP NOW →",
+                sub=f"{product_name[:38]}  ·  60-Day Home Trial",
+                bg=accent,
+                border="#f8f6f2",
+            ),
+            "start": scene_len * 3,
+            "length": scene_len,
+            "position": "bottom",
+            "offset": {"y": 0.13},
+            "transition": {"in": "slideUp", "out": "fade"},
+        },
+    ]
+
+    # Visual Track: Real supplier/fal.ai MP4 footage OR 4 crisp multi-angle real product photo cuts
+    visual_clips: list[dict[str, Any]] = []
     if broll_video_url and broll_video_url.startswith("https://"):
-        visual_clip: dict[str, Any] = {
-            "asset": {
-                "type": "video",
-                "src": broll_video_url,
-                "volume": 0,
-            },
-            "start": 0,
-            "length": "alias://voiceover",
-            "fit": "cover",
-            "transition": {"in": "fade", "out": "fade"},
-        }
-    else:
-        visual_clip = {
-            "asset": {
-                "type": "image",
-                "src": fallback_image_url,
-            },
-            "start": 0,
-            "length": "alias://voiceover",
-            "fit": "cover",
-            "effect": "zoomIn",
-            "transition": {"in": "fade", "out": "fade"},
-        }
+        visual_clips.append(
+            {
+                "asset": {
+                    "type": "video",
+                    "src": broll_video_url,
+                    "volume": 0,
+                },
+                "start": 0,
+                "length": "alias://voiceover" if use_voiceover else total_len,
+                "fit": "contain",
+                "transition": {"in": "fade", "out": "fade"},
+            }
+        )
+    elif images:
+        effects = ["zoomIn", "zoomOut", "zoomIn", "zoomOut"]
+        for i in range(4):
+            img_src = images[i % len(images)]
+            visual_clips.append(
+                {
+                    "asset": {
+                        "type": "image",
+                        "src": img_src,
+                    },
+                    "start": i * scene_len,
+                    "length": scene_len,
+                    "fit": "contain",
+                    "scale": 0.88,
+                    "position": "center",
+                    "offset": {"y": 0.03},
+                    "effect": effects[i],
+                    "transition": {"in": "fade" if i == 0 else "carouselLeft", "out": "fade"},
+                }
+            )
 
-    visual_track = {"clips": [visual_clip]}
+    tracks: list[dict[str, Any]] = []
+
+    if use_voiceover and script_text.strip():
+        voice = os.environ.get("SHOTSTACK_VOICE", "").strip() or VOICE_BY_GEO.get(target_geo.upper(), "George")
+        speech_model = os.environ.get("SHOTSTACK_TTS_MODEL", "elevenlabs-multilingual-v2").strip() or "elevenlabs-multilingual-v2"
+        tracks.append(
+            {
+                "clips": [
+                    {
+                        "asset": {
+                            "type": "rich-caption",
+                            "src": "alias://voiceover",
+                            "font": {"family": "Montserrat", "size": 44, "weight": 700, "color": "#ffffff"},
+                            "stroke": {"width": 4, "color": "#000000"},
+                            "active": {"font": {"color": "#fcba03"}},
+                            "animation": {"style": "highlight"},
+                        },
+                        "start": 0,
+                        "length": "end",
+                        "width": 960,
+                        "height": 220,
+                        "position": "bottom",
+                        "offset": {"y": 0.04},
+                        "fit": "none",
+                    }
+                ]
+            }
+        )
+        tracks.append({"clips": overlay_clips})
+        tracks.append(
+            {
+                "clips": [
+                    {
+                        "alias": "voiceover",
+                        "asset": {
+                            "type": "audio",
+                            "prompt": script_text[:550],
+                            "model": speech_model,
+                            "options": {"voice": voice},
+                        },
+                        "start": 0,
+                        "length": "auto",
+                    }
+                ]
+            }
+        )
+    else:
+        tracks.append({"clips": overlay_clips})
+
+    tracks.append({"clips": visual_clips})
 
     payload: dict[str, Any] = {
         "timeline": {
-            "background": "#111815",
-            "tracks": [captions_track, overlay_track, voiceover_track, visual_track],
+            "background": "#f8f6f2",
+            "tracks": tracks,
         },
         "output": {
             "format": "mp4",

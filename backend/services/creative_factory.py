@@ -550,13 +550,74 @@ def _extract_narration_script(creative: dict[str, Any], script_obj: dict[str, An
     return str(creative.get("primary_text") or creative.get("hook") or creative.get("product_name") or "").strip()
 
 
+def _gather_real_product_media(
+    conn: Any,
+    slug: str,
+    product_name: str,
+    keyword: str = "",
+    kit: dict[str, Any] | None = None,
+) -> tuple[list[str], str]:
+    """Gather real multi-angle CJ Dropshipping product photos and any real supplier video URL."""
+    rows = conn.execute(
+        "SELECT listing_slug, product_name, keyword, supplier_product_name, product_image_url, raw_json FROM sourcing_matches ORDER BY selected DESC, id DESC LIMIT 40"
+    ).fetchall()
+    stop = {"with", "for", "and", "the", "pro", "kit", "set", "dual", "density", "organic", "desk", "workers"}
+    tokens = {
+        t
+        for t in f"{product_name} {keyword}".lower().replace("-", " ").split()
+        if len(t) >= 4 and t not in stop
+    }
+
+    images: list[str] = []
+    video_url = ""
+
+    def _add_img(u: str) -> None:
+        s = str(u or "").strip()
+        if s.startswith("https://") and s not in images:
+            images.append(s)
+
+    if kit and kit.get("product_image_url"):
+        _add_img(kit["product_image_url"])
+
+    for r in rows:
+        d = dict(r)
+        haystack = f"{d.get('listing_slug','')} {d.get('product_name','')} {d.get('keyword','')} {d.get('supplier_product_name','')}".lower()
+        exact = (d.get("listing_slug") == slug) or (d.get("product_name", "").lower() == product_name.lower())
+        tok_match = any(tok in haystack for tok in tokens)
+        if not exact and not tok_match:
+            continue
+        _add_img(d.get("product_image_url") or "")
+        raw_str = d.get("raw_json") or "{}"
+        try:
+            raw = json.loads(raw_str) if isinstance(raw_str, str) else raw_str
+        except Exception:
+            raw = {}
+        if isinstance(raw, dict):
+            if not video_url:
+                vlist = raw.get("videoList") or raw.get("productVideo") or []
+                if isinstance(vlist, list):
+                    for v in vlist:
+                        vu = v.get("url") if isinstance(v, dict) else v
+                        if isinstance(vu, str) and vu.startswith("https://") and ".mp4" in vu.lower():
+                            video_url = vu
+                            break
+                elif isinstance(vlist, str) and vlist.startswith("https://") and ".mp4" in vlist.lower():
+                    video_url = vlist
+            iset = raw.get("productImageSet") or []
+            if isinstance(iset, list):
+                for iu in iset[:3]:
+                    _add_img(iu)
+
+    return images[:6], video_url
+
+
 def trigger_video_render_for_creative(
     conn: Any,
     creative_id: int,
     base_url: str = "https://4sb-brandos.vercel.app",
     prefer_mode: str = "auto",
 ) -> dict[str, Any]:
-    """Dispatch Option A pay-as-you-go 9:16 MP4 render (fal.ai B-roll -> Shotstack AI Voiceover + Captions)."""
+    """Dispatch Option A 9:16 MP4 render using REAL CJ product photos/videos (fal.ai B-roll or Shotstack multi-scene Reels)."""
     row = conn.execute("SELECT * FROM ad_creatives WHERE id = ?", (creative_id,)).fetchone()
     if not row:
         return {"ok": False, "status": "not_found", "error": "Creative not found"}
@@ -567,20 +628,24 @@ def trigger_video_render_for_creative(
     listing = dict(listing_row) if listing_row else {}
     kit = json.loads(listing.get("kit_json") or "{}") if listing else {}
 
-    sm_row = conn.execute(
-        "SELECT product_image_url FROM sourcing_matches WHERE listing_slug = ? OR product_name = ? ORDER BY selected DESC, id DESC LIMIT 1",
-        (slug, c["product_name"]),
-    ).fetchone()
-    supplier_img = dict(sm_row).get("product_image_url", "") if sm_row else kit.get("product_image_url", "")
+    product_images, cj_video_url = _gather_real_product_media(
+        conn,
+        slug=slug,
+        product_name=c["product_name"],
+        keyword=listing.get("keyword") or "",
+        kit=kit,
+    )
+    supplier_img = product_images[0] if product_images else ""
 
     base = base_url.rstrip("/")
-    fallback_png = supplier_img if str(supplier_img).startswith("https://") else f"{base}/api/creatives/{creative_id}/image.png"
+    fallback_png = supplier_img or f"{base}/api/creatives/{creative_id}/image.png"
     script_obj = json.loads(c.get("video_script_json") or "{}")
     narration = _extract_narration_script(c, script_obj)
     sym = listing.get("currency_symbol") or "€"
     price_val = float(listing.get("selling_price") or 99.0)
     price_label = f"{sym}{price_val:.0f}"
     token = make_webhook_token(creative_id)
+    benefits = [b for b in (kit.get("benefits") or []) if isinstance(b, str) and b.strip()][:2]
 
     has_fal = bool(os.environ.get("FAL_KEY", "").strip())
     has_shotstack = bool(os.environ.get("SHOTSTACK_API_KEY", "").strip())
@@ -593,7 +658,7 @@ def trigger_video_render_for_creative(
             "error": "Add FAL_KEY and/or SHOTSTACK_API_KEY in Vercel Environment Variables to render 9:16 MP4 video ads.",
         }
 
-    # Mode 1: fal.ai first (generates AI motion B-roll from supplier photo or text, then chains to Shotstack if SHOTSTACK_API_KEY is set)
+    # Mode 1: fal.ai first (generates AI motion B-roll from real supplier photo, then chains to Shotstack)
     if has_fal and prefer_mode in ("auto", "fal_only", "fal_shotstack"):
         fal_webhook = f"{base}/api/webhooks/fal?creative_id={creative_id}&token={token}"
         fal_res = submit_fal_video_job(
@@ -633,7 +698,8 @@ def trigger_video_render_for_creative(
             "status": "rendering",
         }
 
-    # Mode 2: Shotstack direct (Ken Burns animated product image + ElevenLabs voiceover + word-by-word yellow captions)
+    # Mode 2: Shotstack multi-scene 9:16 Reels ad using REAL CJ product photos/videos (no robotic TTS by default)
+    use_vo = prefer_mode == "shotstack_voiceover"
     shotstack_callback = f"{base}/api/webhooks/shotstack?creative_id={creative_id}&token={token}"
     edit = build_shotstack_edit_payload(
         product_name=c["product_name"],
@@ -642,9 +708,12 @@ def trigger_video_render_for_creative(
         price_label=price_label,
         target_geo=c.get("target_geo") or "DE",
         accent_hex=listing.get("accent_color") or "#115e49",
-        broll_video_url="",
+        broll_video_url=cj_video_url,
         fallback_image_url=fallback_png,
         callback_url=shotstack_callback,
+        product_images=product_images,
+        benefit_lines=benefits,
+        use_voiceover=use_vo,
     )
     ss_res = submit_shotstack_render(edit)
     if not ss_res.get("ok"):
@@ -654,6 +723,9 @@ def trigger_video_render_for_creative(
         "stage": "shotstack_assembly",
         "shotstack_render_id": ss_res["render_id"],
         "shotstack_env": ss_res["env"],
+        "photos_used": len(product_images),
+        "used_cj_video": bool(cj_video_url),
+        "used_voiceover": use_vo,
     }
     conn.execute(
         """
@@ -669,6 +741,9 @@ def trigger_video_render_for_creative(
         "provider": "shotstack",
         "stage": "shotstack_assembly",
         "job_id": ss_res["render_id"],
+        "photos_used": len(product_images),
+        "used_cj_video": bool(cj_video_url),
+        "used_voiceover": use_vo,
         "status": "rendering",
     }
 
