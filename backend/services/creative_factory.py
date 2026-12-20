@@ -661,13 +661,15 @@ def trigger_video_render_for_creative(
     # Mode 1: fal.ai first (generates AI motion B-roll from real supplier photo, then chains to Shotstack)
     if has_fal and prefer_mode in ("auto", "fal_only", "fal_shotstack"):
         fal_webhook = f"{base}/api/webhooks/fal?creative_id={creative_id}&token={token}"
+        raw_dur = (os.environ.get("FAL_VEO_DURATION", "6").strip() or "6").rstrip("s")
+        fal_duration = int(raw_dur) if raw_dur.isdigit() else 6
         fal_res = submit_fal_video_job(
             product_name=c["product_name"],
             keyword=listing.get("keyword") or c["product_name"],
             hook=c.get("hook") or c["product_name"],
             image_url=supplier_img if str(supplier_img).startswith("https://") else "",
             webhook_url=fal_webhook,
-            duration_seconds=5,
+            duration_seconds=fal_duration,
         )
         if not fal_res.get("ok"):
             return fal_res
@@ -679,6 +681,7 @@ def trigger_video_render_for_creative(
             "fal_request_id": fal_res["request_id"],
             "fal_status_url": fal_res["status_url"],
             "fal_response_url": fal_res["response_url"],
+            "fal_duration_seconds": fal_duration,
             "chain_shotstack": provider_tag == "fal_ai_shotstack",
         }
         conn.execute(
@@ -777,6 +780,8 @@ def handle_fal_video_completed(
     if chain_shotstack:
         listing_row = conn.execute("SELECT * FROM storefront_listings WHERE slug = ?", (c["listing_slug"],)).fetchone()
         listing = dict(listing_row) if listing_row else {}
+        kit = json.loads(listing.get("launch_kit_json") or "{}")
+        benefits = [b for b in (kit.get("benefits") or []) if isinstance(b, str) and b.strip()][:2]
         sym = listing.get("currency_symbol") or "€"
         price_val = float(listing.get("selling_price") or 99.0)
         narration = _extract_narration_script(c, script_obj)
@@ -792,6 +797,8 @@ def handle_fal_video_completed(
             accent_hex=listing.get("accent_color") or "#115e49",
             broll_video_url=fal_video_url,
             callback_url=shotstack_callback,
+            benefit_lines=benefits,
+            broll_duration_seconds=float(meta.get("fal_duration_seconds") or 6.0),
         )
         ss_res = submit_shotstack_render(edit)
         if ss_res.get("ok"):

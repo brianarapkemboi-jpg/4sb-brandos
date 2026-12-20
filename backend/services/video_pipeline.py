@@ -217,11 +217,12 @@ def build_shotstack_edit_payload(
     product_images: list[str] | None = None,
     benefit_lines: list[str] | None = None,
     use_voiceover: bool = False,
+    broll_duration_seconds: float | None = None,
 ) -> dict[str, Any]:
-    """Build a crisp 1080x1920 9:16 Shotstack Edit v1 Reel using REAL multi-angle product photos/videos.
+    """Build a crisp, full-bleed 1080x1920 9:16 Shotstack Edit v1 Reel.
 
-    By default (`use_voiceover=False`), builds a fast 12-second (4 x 3s) mute-friendly Meta Reels ad
-    with zero robotic TTS, clean safe-zone typography, and zero cropped text cards.
+    When `broll_video_url` is provided, matches the timeline length exactly to the video clip
+    (`broll_duration_seconds`) so there are zero dead/blank frames after the footage ends.
     """
     import html as _html
 
@@ -245,8 +246,14 @@ def build_shotstack_edit_payload(
         ]
         benefits.append(defaults[len(benefits)])
 
-    scene_len = 3.0
-    total_len = 12.0
+    has_video = bool(broll_video_url and broll_video_url.startswith("https://"))
+    if has_video and broll_duration_seconds and broll_duration_seconds > 0:
+        total_len = float(broll_duration_seconds)
+    elif has_video:
+        total_len = 6.0
+    else:
+        total_len = 12.0
+    scene_len = total_len / 4.0
 
     # Clean HTML overlay cards (top + bottom safe zones for Instagram/Meta Reels UI)
     def _top_pill(text: str, bg: str = "#161b19") -> dict[str, Any]:
@@ -280,6 +287,80 @@ def build_shotstack_edit_payload(
             "height": 230,
         }
 
+    if has_video and total_len <= 6.5:
+        beat = round(total_len / 3.0, 2)
+        caption_beats = [
+            {
+                "asset": _caption_card(_clean_hook(hook)),
+                "start": 0,
+                "length": beat,
+                "position": "bottom",
+                "offset": {"y": 0.13},
+                "transition": {"in": "fade", "out": "fade"},
+            },
+            {
+                "asset": _caption_card(_esc(benefits[0][:64]), sub="★ 4.8 Rated · Premium Ergonomic Support"),
+                "start": beat,
+                "length": beat,
+                "position": "bottom",
+                "offset": {"y": 0.13},
+                "transition": {"in": "slideUp", "out": "fade"},
+            },
+            {
+                "asset": _caption_card(
+                    f"{_esc(price_label)}  ·  SHOP NOW →",
+                    sub=f"{product_name[:38]}  ·  60-Day Home Trial",
+                    bg=accent,
+                    border="#f8f6f2",
+                ),
+                "start": round(beat * 2, 2),
+                "length": round(total_len - beat * 2, 2),
+                "position": "bottom",
+                "offset": {"y": 0.13},
+                "transition": {"in": "slideUp", "out": "fade"},
+            },
+        ]
+    else:
+        caption_beats = [
+            {
+                "asset": _caption_card(_clean_hook(hook)),
+                "start": 0,
+                "length": scene_len,
+                "position": "bottom",
+                "offset": {"y": 0.13},
+                "transition": {"in": "fade", "out": "fade"},
+            },
+            {
+                "asset": _caption_card(_esc(benefits[0][:64]), sub=product_name[:44]),
+                "start": scene_len,
+                "length": scene_len,
+                "position": "bottom",
+                "offset": {"y": 0.13},
+                "transition": {"in": "slideUp", "out": "fade"},
+            },
+            {
+                "asset": _caption_card(_esc(benefits[1][:64]), sub="★ 4.8 Rated · No Cheap Flat Foam"),
+                "start": scene_len * 2,
+                "length": scene_len,
+                "position": "bottom",
+                "offset": {"y": 0.13},
+                "transition": {"in": "slideUp", "out": "fade"},
+            },
+            {
+                "asset": _caption_card(
+                    f"{_esc(price_label)}  ·  SHOP NOW →",
+                    sub=f"{product_name[:38]}  ·  60-Day Home Trial",
+                    bg=accent,
+                    border="#f8f6f2",
+                ),
+                "start": scene_len * 3,
+                "length": round(total_len - scene_len * 3, 2),
+                "position": "bottom",
+                "offset": {"y": 0.13},
+                "transition": {"in": "slideUp", "out": "fade"},
+            },
+        ]
+
     overlay_clips: list[dict[str, Any]] = [
         # Brand eyebrow pill persistent across the top safe zone
         {
@@ -289,47 +370,7 @@ def build_shotstack_edit_payload(
             "position": "top",
             "offset": {"y": -0.09},
         },
-        # Scene 1 Hook (0-3s)
-        {
-            "asset": _caption_card(_clean_hook(hook)),
-            "start": 0,
-            "length": scene_len,
-            "position": "bottom",
-            "offset": {"y": 0.13},
-            "transition": {"in": "fade", "out": "fade"},
-        },
-        # Scene 2 Benefit #1 (3-6s)
-        {
-            "asset": _caption_card(_esc(benefits[0][:64]), sub=product_name[:44]),
-            "start": scene_len,
-            "length": scene_len,
-            "position": "bottom",
-            "offset": {"y": 0.13},
-            "transition": {"in": "slideUp", "out": "fade"},
-        },
-        # Scene 3 Benefit #2 / Social Trust (6-9s)
-        {
-            "asset": _caption_card(_esc(benefits[1][:64]), sub="★ 4.8 Rated · No Cheap Flat Foam"),
-            "start": scene_len * 2,
-            "length": scene_len,
-            "position": "bottom",
-            "offset": {"y": 0.13},
-            "transition": {"in": "slideUp", "out": "fade"},
-        },
-        # Scene 4 Strong CTA Offer Card (9-12s)
-        {
-            "asset": _caption_card(
-                f"{_esc(price_label)}  ·  SHOP NOW →",
-                sub=f"{product_name[:38]}  ·  60-Day Home Trial",
-                bg=accent,
-                border="#f8f6f2",
-            ),
-            "start": scene_len * 3,
-            "length": scene_len,
-            "position": "bottom",
-            "offset": {"y": 0.13},
-            "transition": {"in": "slideUp", "out": "fade"},
-        },
+        *caption_beats,
     ]
 
     # Visual Track: Real supplier/fal.ai MP4 footage OR 4 crisp multi-angle real product photo cuts
@@ -344,7 +385,7 @@ def build_shotstack_edit_payload(
                 },
                 "start": 0,
                 "length": "alias://voiceover" if use_voiceover else total_len,
-                "fit": "contain",
+                "fit": "cover",
                 "transition": {"in": "fade", "out": "fade"},
             }
         )
@@ -428,6 +469,7 @@ def build_shotstack_edit_payload(
         "output": {
             "format": "mp4",
             "fps": 30,
+            "quality": "high",
             "size": {"width": 1080, "height": 1920},
         },
     }
