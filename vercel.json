@@ -26,11 +26,17 @@
       "headers": [
         { "key": "Cache-Control", "value": "public, max-age=31536000, immutable" }
       ]
+    },
+    {
+      "source": "/products/(.*)",
+      "headers": [
+        { "key": "Cache-Control", "value": "public, max-age=86400" }
+      ]
     }
   ],
   "rewrites": [
     {
-      "source": "/((?!api/|api$|store/|store$|lp/|lp$|assets/|favicon\\.svg|vite\\.svg).*)",
+      "source": "/((?!api/|api$|store/|store$|lp/|lp$|assets/|products/|favicon\\.svg|vite\\.svg).*)",
       "destination": "/index.html"
     }
   ],

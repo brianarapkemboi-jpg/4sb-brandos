@@ -389,6 +389,33 @@ def _meta_pixel_script(pixel_id: str) -> str:
 """
 
 
+PRODUCT_STUDIO_IMAGES = {
+    "orthocore-dual-density-lumbar-kit-gb": "/products/orthocore-dual-density-lumbar-kit-gb.jpg",
+    "thermcalm-bamboo-cooling-sleep-throw-de": "/products/thermcalm-bamboo-cooling-sleep-throw-de.jpg",
+    "aerogrip-magnetic-gym-bottle-pro-fr": "/products/aerogrip-magnetic-gym-bottle-pro-fr.jpg",
+    "ergokneel-birch-posture-chair-de": "/products/ergokneel-birch-posture-chair-de.jpg",
+    "aerobreathe-magnetic-nasal-relief-kit-de": "/products/aerobreathe-magnetic-nasal-relief-kit-de.jpg",
+    "spinawell-organic-acupressure-mat-set-de": "/products/spinawell-organic-acupressure-mat-set-de.jpg",
+}
+
+PRODUCT_GALLERY_MAP = {
+    "orthocore-dual-density-lumbar-kit-gb": [
+        ("/products/orthocore/lifestyle-3x4.jpg", "OrthoCore Dual-Density Lumbar Kit mounted on ergonomic mesh office chair"),
+        ("/products/orthocore/infographic-3x4.jpg", "OrthoCore Dual-Density Lumbar Kit benefits and 60-day UK trial"),
+        ("/products/orthocore/compare-3x4.jpg", "OrthoCore vs generic foam lumbar cushion comparison"),
+        ("/products/orthocore/offer-92-3x4.jpg", "OrthoCore 22% off launch offer with VAT included"),
+    ],
+}
+
+
+def _resolve_product_image(slug: str, kit: dict[str, Any] | None = None, fallback: str = "") -> str:
+    if slug in PRODUCT_STUDIO_IMAGES:
+        return PRODUCT_STUDIO_IMAGES[slug]
+    if kit and kit.get("product_image_url"):
+        return str(kit["product_image_url"])
+    return fallback
+
+
 def _shell_html(
     title: str,
     description: str,
@@ -396,11 +423,15 @@ def _shell_html(
     json_ld: dict[str, Any] | None = None,
     pixel_id: str = "",
     hide_nav_chrome: bool = False,
+    og_image: str = "",
+    canonical_url: str = "",
 ) -> str:
     schema_tag = (
         f'<script type="application/ld+json">{json.dumps(json_ld)}</script>' if json_ld else ""
     )
     pixel_tag = _meta_pixel_script(pixel_id)
+    og_img_tag = f'\n  <meta property="og:image" content="{html.escape(og_image)}" />\n  <meta name="twitter:card" content="summary_large_image" />\n  <meta name="twitter:image" content="{html.escape(og_image)}" />' if og_image else ""
+    canonical_tag = f'\n  <link rel="canonical" href="{html.escape(canonical_url)}" />' if canonical_url else ""
     header_html = (
         """
   <header class="nav">
@@ -430,9 +461,10 @@ def _shell_html(
   <meta name="viewport" content="width=device-width, initial-scale=1.0" />
   <title>{html.escape(title)}</title>
   <meta name="description" content="{html.escape(description)}" />
+  <meta name="robots" content="index, follow" />
   <meta property="og:title" content="{html.escape(title)}" />
   <meta property="og:description" content="{html.escape(description)}" />
-  <meta property="og:type" content="website" />
+  <meta property="og:type" content="website" />{og_img_tag}{canonical_tag}
   <link rel="icon" type="image/svg+xml" href="/api/brand/logo.svg" />
   <link rel="preconnect" href="https://fonts.googleapis.com" />
   <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin />
@@ -468,16 +500,27 @@ def render_storefront_index(listings: list[dict[str, Any]], pixel_id: str = "") 
         benefits = kit.get("benefits", [])[:2]
         bullets = "".join(f"<li style='margin-bottom:4px;'>{html.escape(b)}</li>" for b in benefits)
 
-        cards_html.append(f"""
-        <article class="card">
+        img_url = _resolve_product_image(str(item["slug"]), kit)
+        if img_url:
+            visual_inner = f"""
+          <a href="/store/p/{slug}" class="card-visual" style="background:#f8f6f2;padding:0;position:relative;overflow:hidden;min-height:260px;display:block;">
+            <span class="badge" style="position:absolute;top:12px;left:12px;z-index:2;background:#115e49;color:#fff;">{geo} Market · VAT Included</span>
+            <img src="{html.escape(img_url)}" alt="{name} — {html.escape(item.get('keyword',''))}" loading="lazy" style="width:100%;height:260px;object-fit:cover;display:block;" />
+          </a>"""
+        else:
+            visual_inner = f"""
           <a href="/store/p/{slug}" class="card-visual" style="background: linear-gradient(145deg, {accent}, #161b19);">
             <span class="badge">{geo} Market · VAT Included</span>
             <div>
               <div style="font-size:12px;opacity:0.85;text-transform:uppercase;letter-spacing:0.06em;">{html.escape(item.get('keyword',''))}</div>
               <div style="font-family:'Fraunces',serif;font-size:22px;font-weight:600;margin-top:4px;line-height:1.2;">{name}</div>
             </div>
-          </a>
+          </a>"""
+
+        cards_html.append(f"""
+        <article class="card">{visual_inner}
           <div class="card-body">
+            <h2 style="font-family:'Fraunces',serif;font-size:19px;font-weight:600;margin:0 0 6px;line-height:1.25;">{name}</h2>
             <div style="font-size:12.5px;color:var(--muted);margin-bottom:6px;">★★★★★ 4.8 (142 verified reviews) · {sub}</div>
             <ul style="margin:6px 0 12px 18px;padding:0;font-size:13px;color:var(--ink);flex:1;">{bullets}</ul>
             <div class="price-row">
@@ -562,6 +605,21 @@ def render_product_page(item: dict[str, Any], pixel_id: str = "") -> str:
         for f in faqs
     )
 
+    img_url = _resolve_product_image(str(item["slug"]), kit)
+    gallery_items = PRODUCT_GALLERY_MAP.get(str(item["slug"]), [])
+    hero_img_html = (
+        f'<img src="{html.escape(img_url)}" alt="{name}" style="width:100%;max-height:360px;object-fit:contain;border-radius:12px;background:#f8f6f2;margin-top:16px;" />'
+        if img_url
+        else ""
+    )
+    gallery_html = ""
+    if gallery_items:
+        thumbs = "".join(
+            f'<img src="{html.escape(u)}" alt="{html.escape(alt)}" loading="lazy" style="width:100%;border-radius:10px;border:1px solid var(--border);object-fit:cover;" />'
+            for u, alt in gallery_items
+        )
+        gallery_html = f'<section style="margin-top:24px;"><h2 style="font-family:\'Fraunces\',serif;font-size:20px;margin:0 0 12px;">Product Details &amp; Real-World Fit</h2><div style="display:grid;grid-template-columns:repeat(auto-fit,minmax(200px,1fr));gap:14px;">{thumbs}</div></section>'
+
     body = f"""
     <main class="wrap">
       <div style="margin-bottom:18px;font-size:13px;color:var(--muted);">
@@ -573,6 +631,7 @@ def render_product_page(item: dict[str, Any], pixel_id: str = "") -> str:
             <span class="badge">{country} Edition · VAT Included</span>
             <h1 style="font-family:'Fraunces',serif;font-size:34px;margin:14px 0 8px;line-height:1.15;">{name}</h1>
             <p style="margin:0;opacity:0.9;font-size:15px;">{tagline}</p>
+            {hero_img_html}
           </div>
           <div style="border-top:1px solid rgba(255,255,255,0.2);padding-top:16px;font-size:13px;display:flex;justify-content:space-between;flex-wrap:wrap;gap:10px;">
             <span>★★★★★ 4.8 / 5.0 (142 Reviews)</span>
@@ -600,7 +659,7 @@ def render_product_page(item: dict[str, Any], pixel_id: str = "") -> str:
           <ul style="margin:0 0 0 18px;padding:0;font-size:14px;">{benefits_html}</ul>
         </div>
       </section>
-
+      {gallery_html}
       <section style="background:#fff;border:1px solid var(--border);border-radius:14px;padding:28px;margin-top:32px;">
         <h2 style="font-family:'Fraunces',serif;font-size:22px;margin:0 0 8px;">Frequently Asked Questions</h2>
         {faq_html}
@@ -624,12 +683,16 @@ def render_product_page(item: dict[str, Any], pixel_id: str = "") -> str:
       }}
     </script>
     """
+    ld = dict(seo.get("json_ld") or {})
+    if ld and img_url:
+        ld["image"] = img_url
     return _shell_html(
         title=seo.get("title_tag") or f"{item['product_name']} | NordHaus Wellness EU",
         description=seo.get("meta_description") or tagline,
         body_html=body,
-        json_ld=seo.get("json_ld"),
+        json_ld=ld or seo.get("json_ld"),
         pixel_id=pixel_id,
+        og_image=img_url,
     )
 
 
@@ -649,11 +712,11 @@ def render_ad_landing_page(item: dict[str, Any], pixel_id: str = "", supplier_im
     savings_pct = max(15, int(round((1 - (price / max(compare, price + 1))) * 100)))
     benefits = kit.get("benefits", [])
     faqs = kit.get("faqs", [])
-    img_url = supplier_image_url or kit.get("product_image_url") or ""
+    img_url = _resolve_product_image(str(item["slug"]), kit, fallback=supplier_image_url)
 
     media_html = (
-        f'<img src="{html.escape(img_url)}" alt="{name}" style="width:100%;max-height:360px;object-fit:contain;border-radius:12px;background:#fff;padding:12px;margin-top:16px;" />'
-        if img_url and img_url.startswith("http")
+        f'<img src="{html.escape(img_url)}" alt="{name}" style="width:100%;max-height:360px;object-fit:contain;border-radius:12px;background:#f8f6f2;padding:8px;margin-top:16px;" />'
+        if img_url and img_url.startswith(("http", "/"))
         else f'<div style="margin-top:20px;padding:24px;border-radius:12px;background:rgba(255,255,255,0.12);border:1px solid rgba(255,255,255,0.2);font-size:13.5px;">✓ Verified EU Batch QC · Direct Brand Edition · Zero Cheap Marketplace Foam</div>'
     )
 
