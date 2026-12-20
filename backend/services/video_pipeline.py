@@ -95,20 +95,19 @@ DEFAULT_FAL_IMAGE_MODEL = "fal-ai/flux/dev"
 def build_product_motion_prompt(product_name: str, keyword: str, hook: str, for_i2v: bool = False) -> str:
     if for_i2v:
         return (
-            f"Smooth cinematic commercial push-in and subtle 25-degree orbital camera glide around {product_name}. "
-            f"Preserve the exact product design, clean contours, and fabric texture with tack-sharp focus and shallow depth of field. "
-            f"Soft natural morning sunlight shifting gently across the ergonomic cushion and minimalist Scandinavian oak home-office studio. "
-            f"Audio: warm subtle ambient commercial background music and soft realistic fabric foley, no narration, no voices. "
-            f"Zero text, zero logos, zero watermarks."
+            f"Ultra-clean locked-gimbal commercial push-in around {product_name}. "
+            f"Preserve exact product shape and smooth matte surfaces with tack-sharp crystal-clear focus throughout. "
+            f"Even diffused softbox studio daylight in a minimalist Scandinavian oak home office. "
+            f"Audio: warm subtle ambient commercial background music and soft realistic studio foley, no narration, no voices. "
+            f"Strictly zero shimmer, zero glittering, zero flicker, zero film grain, zero text, zero logos, zero watermarks."
         )
     return (
-        f"Ultra-sharp vertical 9:16 luxury D2C commercial film shot on cinema camera for {product_name} ({keyword}). "
-        f"A sleek charcoal-grey contoured ergonomic memory-foam lumbar support cushion strapped cleanly onto a modern minimalist home-office chair "
-        f"beside a pale oak desk in a sunlit Scandinavian apartment. "
-        f"Slow smooth dolly push-in revealing breathable knit fabric texture, stitched seams, and natural morning window light. "
-        f"Shallow depth of field, photorealistic editorial lighting, calm premium aesthetic. "
+        f"Ultra-sharp vertical 9:16 4K commercial studio film for {product_name} ({keyword}). "
+        f"A sleek charcoal-grey contoured ergonomic memory-foam lumbar support cushion with a smooth matte solid cover (no fine woven pattern), "
+        f"strapped cleanly onto a modern minimalist matte-white and light-oak desk chair in a calm Scandinavian home office. "
+        f"Very slow, rock-steady locked-gimbal dolly push-in. Even diffused natural daylight, clean crisp edges, high dynamic range, deep clean shadows, crystal-clear lens sharpness. "
         f"Audio: warm subtle ambient commercial background music and soft realistic studio foley, no narration, no voices. "
-        f"Strictly zero on-screen text, zero brand logos, zero watermarks."
+        f"Strictly zero shimmer, zero glittering, zero moire, zero flicker, zero film grain, zero floating dust or bokeh sparkles, zero on-screen text, zero brand logos, zero watermarks."
     )
 
 
@@ -160,6 +159,7 @@ def submit_fal_video_job(
     webhook_url: str = "",
     duration_seconds: int = 5,
     force_t2v: bool = False,
+    use_standard: bool = False,
 ) -> dict[str, Any]:
     """Queue an async AI product B-roll video generation job on fal.ai (pay-per-second, no monthly fee)."""
     fal_key = os.environ.get("FAL_KEY", "").strip()
@@ -168,7 +168,9 @@ def submit_fal_video_job(
 
     custom_model = os.environ.get("FAL_VIDEO_MODEL", "").strip()
     has_image = (not force_t2v) and bool(image_url and image_url.startswith("https://"))
-    if force_t2v:
+    if use_standard:
+        model_id = "fal-ai/veo3.1/image-to-video" if has_image else "fal-ai/veo3.1"
+    elif force_t2v:
         model_id = (custom_model.replace("/image-to-video", "") if custom_model else DEFAULT_FAL_T2V_MODEL) or DEFAULT_FAL_T2V_MODEL
     else:
         model_id = custom_model or (DEFAULT_FAL_I2V_MODEL if has_image else DEFAULT_FAL_T2V_MODEL)
@@ -313,35 +315,37 @@ def build_shotstack_edit_payload(
     scene_len = total_len / 4.0
 
     # Clean HTML overlay cards (top + bottom safe zones for Instagram/Meta Reels UI)
-    def _top_pill(text: str, bg: str = "#161b19") -> dict[str, Any]:
+    def _top_pill(text: str, bg: str = "#115e49") -> dict[str, Any]:
         return {
             "type": "html",
             "html": (
-                f"<div style='width:980px;text-align:center;font-family:Montserrat,Arial,sans-serif;'>"
-                f"<div style='display:inline-block;padding:12px 26px;background:{bg};color:#f8f6f2;"
-                f"border-radius:999px;font-size:24px;font-weight:700;letter-spacing:1.6px;'>"
+                f"<div style='box-sizing:border-box;width:1000px;text-align:center;font-family:Montserrat,Arial,sans-serif;padding:8px;'>"
+                f"<div style='display:inline-block;padding:16px 34px;background:{bg};color:#ffffff;"
+                f"border:3px solid rgba(255,255,255,0.85);border-radius:999px;font-size:28px;font-weight:800;"
+                f"letter-spacing:1.4px;text-shadow:0 2px 6px rgba(0,0,0,0.45);'>"
                 f"{_esc(text)}</div></div>"
             ),
-            "width": 1000,
-            "height": 90,
+            "width": 1020,
+            "height": 115,
         }
 
-    def _caption_card(line: str, sub: str = "", bg: str = "rgba(22,27,25,0.92)", border: str = accent) -> dict[str, Any]:
+    def _caption_card(line: str, sub: str = "", bg: str = "rgba(12,16,14,0.96)", border: str = accent) -> dict[str, Any]:
         sub_html = (
-            f"<div style='font-size:26px;font-weight:500;margin-top:10px;color:#e6e0d4;'>{_esc(sub)}</div>"
+            f"<div style='font-size:30px;font-weight:600;margin-top:14px;color:#f5f2eb;letter-spacing:0.2px;'>{_esc(sub)}</div>"
             if sub
             else ""
         )
         return {
             "type": "html",
             "html": (
-                f"<div style='width:940px;padding:26px 32px;background:{bg};"
-                f"border:3px solid {border};border-radius:26px;color:#ffffff;"
-                f"font-family:Montserrat,Arial,sans-serif;text-align:center;line-height:1.22;'>"
-                f"<div style='font-size:40px;font-weight:700;'>{line}</div>{sub_html}</div>"
+                f"<div style='box-sizing:border-box;width:980px;margin:0 auto;padding:30px 36px;background:{bg};"
+                f"border:4px solid {border};border-radius:28px;color:#ffffff;"
+                f"font-family:Montserrat,Arial,sans-serif;text-align:center;line-height:1.18;'>"
+                f"<div style='font-size:48px;font-weight:800;letter-spacing:-0.4px;text-shadow:0 2px 8px rgba(0,0,0,0.55);'>{line}</div>"
+                f"{sub_html}</div>"
             ),
-            "width": 980,
-            "height": 230,
+            "width": 1020,
+            "height": 300,
         }
 
     if has_video and total_len <= 6.5:

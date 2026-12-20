@@ -659,12 +659,13 @@ def trigger_video_render_for_creative(
             "error": "Add FAL_KEY and/or SHOTSTACK_API_KEY in Vercel Environment Variables to render 9:16 MP4 video ads.",
         }
 
-    # Mode 1: fal.ai first (studio_i2v / veo_t2v / auto) -> optionally chains to Shotstack
-    if has_fal and prefer_mode in ("auto", "fal_only", "fal_shotstack", "studio_i2v", "studio_i2v_only", "veo_t2v", "veo_t2v_only"):
+    # Mode 1: fal.ai first (default auto -> veo_t2v; also supports veo_t2v_pro, studio_i2v, fal_i2v) -> optionally chains to Shotstack
+    if has_fal and prefer_mode in ("auto", "fal_only", "fal_shotstack", "fal_i2v", "studio_i2v", "studio_i2v_only", "veo_t2v", "veo_t2v_only", "veo_t2v_pro", "veo_t2v_pro_only"):
         fal_webhook = f"{base}/api/webhooks/fal?creative_id={creative_id}&token={token}"
         raw_dur = (os.environ.get("FAL_VEO_DURATION", "6").strip() or "6").rstrip("s")
         fal_duration = int(raw_dur) if raw_dur.isdigit() else 6
-        use_t2v = prefer_mode in ("veo_t2v", "veo_t2v_only")
+        use_t2v = prefer_mode in ("auto", "fal_only", "fal_shotstack", "veo_t2v", "veo_t2v_only", "veo_t2v_pro", "veo_t2v_pro_only")
+        use_standard = prefer_mode in ("veo_t2v_pro", "veo_t2v_pro_only")
         hero_image_url = ""
         hero_image_model = ""
         input_image = ""
@@ -687,11 +688,12 @@ def trigger_video_render_for_creative(
             webhook_url=fal_webhook,
             duration_seconds=fal_duration,
             force_t2v=use_t2v,
+            use_standard=use_standard,
         )
         if not fal_res.get("ok"):
             return fal_res
 
-        only_fal = prefer_mode in ("fal_only", "studio_i2v_only", "veo_t2v_only")
+        only_fal = prefer_mode in ("fal_only", "studio_i2v_only", "veo_t2v_only", "veo_t2v_pro_only")
         provider_tag = "fal_ai_shotstack" if (has_shotstack and not only_fal) else "fal_ai"
         script_obj["render_meta"] = {
             "stage": "fal_broll",
