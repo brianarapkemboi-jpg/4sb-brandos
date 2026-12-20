@@ -665,7 +665,10 @@ def trigger_video_render_for_creative(
         raw_dur = (os.environ.get("FAL_VEO_DURATION", "6").strip() or "6").rstrip("s")
         fal_duration = int(raw_dur) if raw_dur.isdigit() else 6
         use_t2v = prefer_mode in ("auto", "fal_only", "fal_shotstack", "veo_t2v", "veo_t2v_only", "veo_t2v_pro", "veo_t2v_pro_only")
-        use_standard = prefer_mode in ("veo_t2v_pro", "veo_t2v_pro_only")
+        veo_tier = (os.environ.get("FAL_VEO_TIER", "standard").strip() or "standard").lower()
+        use_standard = prefer_mode in ("veo_t2v_pro", "veo_t2v_pro_only") or (
+            prefer_mode in ("auto", "fal_only", "fal_shotstack") and veo_tier != "fast"
+        )
         hero_image_url = ""
         hero_image_model = ""
         input_image = ""
