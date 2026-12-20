@@ -89,14 +89,67 @@ def _http_json(
         return {"_error": str(exc)}
 
 
-def build_product_motion_prompt(product_name: str, keyword: str, hook: str) -> str:
+DEFAULT_FAL_IMAGE_MODEL = "fal-ai/flux/dev"
+
+
+def build_product_motion_prompt(product_name: str, keyword: str, hook: str, for_i2v: bool = False) -> str:
+    if for_i2v:
+        return (
+            f"Smooth cinematic commercial push-in and subtle 25-degree orbital camera glide around {product_name}. "
+            f"Preserve the exact product design, clean contours, and fabric texture with tack-sharp focus and shallow depth of field. "
+            f"Soft natural morning sunlight shifting gently across the ergonomic cushion and minimalist Scandinavian oak home-office studio. "
+            f"Audio: warm subtle ambient commercial background music and soft realistic fabric foley, no narration, no voices. "
+            f"Zero text, zero logos, zero watermarks."
+        )
     return (
-        f"Vertical 9:16 commercial product B-roll showcase for {product_name} ({keyword}). "
-        f"Clean modern European home studio lighting, smooth slow 30-degree orbital camera push-in revealing crisp product details, "
-        f"premium materials, natural depth of field, high-converting D2C e-commerce visual style. "
-        f"Audio: warm subtle ambient commercial background music and soft realistic product foley, no robotic narration. "
-        f"No garbled text or watermarks. Theme: {hook[:120]}"
+        f"Ultra-sharp vertical 9:16 luxury D2C commercial film shot on cinema camera for {product_name} ({keyword}). "
+        f"A sleek charcoal-grey contoured ergonomic memory-foam lumbar support cushion strapped cleanly onto a modern minimalist home-office chair "
+        f"beside a pale oak desk in a sunlit Scandinavian apartment. "
+        f"Slow smooth dolly push-in revealing breathable knit fabric texture, stitched seams, and natural morning window light. "
+        f"Shallow depth of field, photorealistic editorial lighting, calm premium aesthetic. "
+        f"Audio: warm subtle ambient commercial background music and soft realistic studio foley, no narration, no voices. "
+        f"Strictly zero on-screen text, zero brand logos, zero watermarks."
     )
+
+
+def generate_fal_hero_image(product_name: str, keyword: str) -> dict[str, Any]:
+    """Generate a clean, text-free 1080x1920 vertical 9:16 studio hero product photo on fal.ai."""
+    fal_key = os.environ.get("FAL_KEY", "").strip()
+    if not fal_key:
+        return {"ok": False, "error": "FAL_KEY environment variable is not set."}
+
+    image_model = os.environ.get("FAL_IMAGE_MODEL", DEFAULT_FAL_IMAGE_MODEL).strip() or DEFAULT_FAL_IMAGE_MODEL
+    prompt = (
+        f"Editorial commercial product photography, vertical 9:16 framing, of {product_name} ({keyword}). "
+        f"Sleek matte charcoal-grey contoured ergonomic memory-foam lumbar support cushion mounted cleanly on a modern minimalist white-and-oak desk chair "
+        f"in a sunlit Scandinavian home office. Crisp breathable woven fabric texture, clean stitched edges, soft natural morning window light, "
+        f"warm cream walls, gentle plant bokeh in background, shot on 50mm lens, f/2.2, ultra-sharp tack-focus, magazine-quality D2C hero photo. "
+        f"Strictly zero text, zero words, zero logos, zero watermarks, zero badges."
+    )
+    resp = _http_json(
+        f"https://fal.run/{image_model.lstrip('/')}",
+        method="POST",
+        headers={"Authorization": f"Key {fal_key}"},
+        payload={
+            "prompt": prompt,
+            "image_size": {"width": 1080, "height": 1920},
+            "num_inference_steps": 28,
+            "guidance_scale": 3.5,
+            "num_images": 1,
+            "enable_safety_checker": True,
+            "output_format": "jpeg",
+        },
+        timeout=45,
+    )
+    images = resp.get("images") or []
+    url = str((images[0] or {}).get("url") or "") if images and isinstance(images[0], dict) else ""
+    if resp.get("_error") or not url:
+        return {
+            "ok": False,
+            "error": resp.get("_error") or "fal.ai hero image generation failed",
+            "details": resp,
+        }
+    return {"ok": True, "image_url": url, "model": image_model}
 
 
 def submit_fal_video_job(
@@ -106,6 +159,7 @@ def submit_fal_video_job(
     image_url: str = "",
     webhook_url: str = "",
     duration_seconds: int = 5,
+    force_t2v: bool = False,
 ) -> dict[str, Any]:
     """Queue an async AI product B-roll video generation job on fal.ai (pay-per-second, no monthly fee)."""
     fal_key = os.environ.get("FAL_KEY", "").strip()
@@ -113,10 +167,13 @@ def submit_fal_video_job(
         return {"ok": False, "status": "needs_credentials", "error": "FAL_KEY environment variable is not set."}
 
     custom_model = os.environ.get("FAL_VIDEO_MODEL", "").strip()
-    has_image = bool(image_url and image_url.startswith("https://"))
-    model_id = custom_model or (DEFAULT_FAL_I2V_MODEL if has_image else DEFAULT_FAL_T2V_MODEL)
+    has_image = (not force_t2v) and bool(image_url and image_url.startswith("https://"))
+    if force_t2v:
+        model_id = (custom_model.replace("/image-to-video", "") if custom_model else DEFAULT_FAL_T2V_MODEL) or DEFAULT_FAL_T2V_MODEL
+    else:
+        model_id = custom_model or (DEFAULT_FAL_I2V_MODEL if has_image else DEFAULT_FAL_T2V_MODEL)
 
-    prompt = build_product_motion_prompt(product_name, keyword, hook)
+    prompt = build_product_motion_prompt(product_name, keyword, hook, for_i2v=has_image)
     if "veo3" in model_id:
         # Veo 3.1 accepts discrete string durations: "4s", "6s", or "8s".
         if duration_seconds <= 4:

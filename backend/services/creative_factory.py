@@ -13,6 +13,7 @@ from typing import Any
 from services.meta_4sb_engine import rewrite_copy_with_emojis
 from services.video_pipeline import (
     build_shotstack_edit_payload,
+    generate_fal_hero_image,
     make_webhook_token,
     poll_fal_video_job,
     poll_shotstack_render,
@@ -658,30 +659,50 @@ def trigger_video_render_for_creative(
             "error": "Add FAL_KEY and/or SHOTSTACK_API_KEY in Vercel Environment Variables to render 9:16 MP4 video ads.",
         }
 
-    # Mode 1: fal.ai first (generates AI motion B-roll from real supplier photo, then chains to Shotstack)
-    if has_fal and prefer_mode in ("auto", "fal_only", "fal_shotstack"):
+    # Mode 1: fal.ai first (studio_i2v / veo_t2v / auto) -> optionally chains to Shotstack
+    if has_fal and prefer_mode in ("auto", "fal_only", "fal_shotstack", "studio_i2v", "studio_i2v_only", "veo_t2v", "veo_t2v_only"):
         fal_webhook = f"{base}/api/webhooks/fal?creative_id={creative_id}&token={token}"
         raw_dur = (os.environ.get("FAL_VEO_DURATION", "6").strip() or "6").rstrip("s")
         fal_duration = int(raw_dur) if raw_dur.isdigit() else 6
+        use_t2v = prefer_mode in ("veo_t2v", "veo_t2v_only")
+        hero_image_url = ""
+        hero_image_model = ""
+        input_image = ""
+
+        if prefer_mode in ("studio_i2v", "studio_i2v_only"):
+            hero_res = generate_fal_hero_image(c["product_name"], listing.get("keyword") or c["product_name"])
+            if not hero_res.get("ok"):
+                return hero_res
+            hero_image_url = str(hero_res["image_url"])
+            hero_image_model = str(hero_res.get("model") or "")
+            input_image = hero_image_url
+        elif not use_t2v:
+            input_image = supplier_img if str(supplier_img).startswith("https://") else ""
+
         fal_res = submit_fal_video_job(
             product_name=c["product_name"],
             keyword=listing.get("keyword") or c["product_name"],
             hook=c.get("hook") or c["product_name"],
-            image_url=supplier_img if str(supplier_img).startswith("https://") else "",
+            image_url=input_image,
             webhook_url=fal_webhook,
             duration_seconds=fal_duration,
+            force_t2v=use_t2v,
         )
         if not fal_res.get("ok"):
             return fal_res
 
-        provider_tag = "fal_ai_shotstack" if (has_shotstack and prefer_mode != "fal_only") else "fal_ai"
+        only_fal = prefer_mode in ("fal_only", "studio_i2v_only", "veo_t2v_only")
+        provider_tag = "fal_ai_shotstack" if (has_shotstack and not only_fal) else "fal_ai"
         script_obj["render_meta"] = {
             "stage": "fal_broll",
+            "mode": prefer_mode,
             "fal_model": fal_res["model"],
             "fal_request_id": fal_res["request_id"],
             "fal_status_url": fal_res["status_url"],
             "fal_response_url": fal_res["response_url"],
             "fal_duration_seconds": fal_duration,
+            "hero_image_url": hero_image_url,
+            "hero_image_model": hero_image_model,
             "chain_shotstack": provider_tag == "fal_ai_shotstack",
         }
         conn.execute(
@@ -695,7 +716,10 @@ def trigger_video_render_for_creative(
         return {
             "ok": True,
             "creative_id": creative_id,
+            "mode": prefer_mode,
             "provider": provider_tag,
+            "model": fal_res["model"],
+            "hero_image_url": hero_image_url,
             "stage": "fal_broll",
             "job_id": fal_res["request_id"],
             "status": "rendering",
