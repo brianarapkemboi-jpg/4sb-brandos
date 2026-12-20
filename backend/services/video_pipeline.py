@@ -94,6 +94,7 @@ def build_product_motion_prompt(product_name: str, keyword: str, hook: str) -> s
         f"Vertical 9:16 commercial product B-roll showcase for {product_name} ({keyword}). "
         f"Clean modern European home studio lighting, smooth slow 30-degree orbital camera push-in revealing crisp product details, "
         f"premium materials, natural depth of field, high-converting D2C e-commerce visual style. "
+        f"Audio: warm subtle ambient commercial background music and soft realistic product foley, no robotic narration. "
         f"No garbled text or watermarks. Theme: {hook[:120]}"
     )
 
@@ -129,7 +130,7 @@ def submit_fal_video_job(
             "aspect_ratio": "9:16",
             "duration": veo_duration,
             "resolution": os.environ.get("FAL_VIDEO_RESOLUTION", "1080p").strip() or "1080p",
-            "generate_audio": os.environ.get("FAL_VEO_AUDIO", "false").strip().lower() in ("1", "true", "yes"),
+            "generate_audio": os.environ.get("FAL_VEO_AUDIO", "true").strip().lower() in ("1", "true", "yes"),
         }
         if has_image and "image-to-video" in model_id:
             payload["image_url"] = image_url
@@ -339,7 +340,7 @@ def build_shotstack_edit_payload(
                 "asset": {
                     "type": "video",
                     "src": broll_video_url,
-                    "volume": 0,
+                    "volume": 0 if use_voiceover else 1,
                 },
                 "start": 0,
                 "length": "alias://voiceover" if use_voiceover else total_len,
