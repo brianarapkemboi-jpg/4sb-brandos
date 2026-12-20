@@ -12,8 +12,8 @@ import urllib.request
 from typing import Any
 
 
-DEFAULT_FAL_I2V_MODEL = "minimax/h3-max/image-to-video"
-DEFAULT_FAL_T2V_MODEL = "minimax/h3-max/text-to-video"
+DEFAULT_FAL_I2V_MODEL = "fal-ai/veo3.1/fast/image-to-video"
+DEFAULT_FAL_T2V_MODEL = "fal-ai/veo3.1/fast"
 
 VOICE_BY_GEO = {
     "GB": "George",
@@ -116,19 +116,40 @@ def submit_fal_video_job(
     model_id = custom_model or (DEFAULT_FAL_I2V_MODEL if has_image else DEFAULT_FAL_T2V_MODEL)
 
     prompt = build_product_motion_prompt(product_name, keyword, hook)
-    payload: dict[str, Any] = {
-        "prompt": prompt,
-        "duration": int(duration_seconds),
-    }
-    if "minimax/h3-max" in model_id:
-        payload["resolution"] = os.environ.get("FAL_VIDEO_RESOLUTION", "768P").strip() or "768P"
-        payload["prompt_expansion_mode"] = "balanced"
+    if "veo3" in model_id:
+        # Veo 3.1 accepts discrete string durations: "4s", "6s", or "8s".
+        if duration_seconds <= 4:
+            veo_duration = "4s"
+        elif duration_seconds <= 6:
+            veo_duration = "6s"
+        else:
+            veo_duration = "8s"
+        payload: dict[str, Any] = {
+            "prompt": prompt,
+            "aspect_ratio": "9:16",
+            "duration": veo_duration,
+            "resolution": os.environ.get("FAL_VIDEO_RESOLUTION", "1080p").strip() or "1080p",
+            "generate_audio": os.environ.get("FAL_VEO_AUDIO", "false").strip().lower() in ("1", "true", "yes"),
+        }
+        if has_image and "image-to-video" in model_id:
+            payload["image_url"] = image_url
+    elif "minimax/h3-max" in model_id:
+        payload = {
+            "prompt": prompt,
+            "duration": int(duration_seconds),
+            "resolution": os.environ.get("FAL_VIDEO_RESOLUTION", "768P").strip() or "768P",
+            "prompt_expansion_mode": "balanced",
+        }
         if has_image:
             payload["image_url"] = image_url
         else:
             payload["aspect_ratio"] = "9:16"
     else:
-        payload["aspect_ratio"] = "9:16"
+        payload = {
+            "prompt": prompt,
+            "duration": int(duration_seconds),
+            "aspect_ratio": "9:16",
+        }
         if has_image:
             payload["image_url"] = image_url
 
